@@ -59,7 +59,7 @@ npm run dev     # local server at http://localhost:8787
 
 ## Contributions
 
-I maintain this repository for my own use only. I do not accept feature requests or pull requests. If you want to change the app, fork the repository and make the changes in your fork.
+I maintain this repository for my own use. Unless I think a feature is worthwhile to have, I will likely not include it in this app. So if you want to modify it, fork the repository and make the changes in your fork.
 
 ## License
 
