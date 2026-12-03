@@ -18,7 +18,7 @@ const DR2 = /\bpayment of\b|thank you for using\b|\bdone at\b|\btransaction of\b
 const ACC = /\b(?:a\/c|acct|account|acc|ac)\.?\s*(?:no\.?\s*)?(?:\d{0,6}[x*]+)?(\d{3,6})\b/i;
 // cards: "Credit Card ending 5667", "card xx5555", "CC 1111": spends go to a card account
 const CARD = /\b(?:card|cc)\b(?:\s*(?:no\.?|ending(?: with)?|xx+|\*+))*\s*[x*]*(\d{4})\b/i;
-const REF = /\bupi[\/:\s-]*(?:ref(?:erence)?\.?\s*(?:no\.?)?\s*:?\s*)?(\d{12})\b|\bref(?:erence)?\.?\s*(?:no\.?)?\s*:?\s*(\d{12})\b/i;
+const REF = /\bupi[\/:\s-]*(?:rev[\/:\s-]*)?(?:ref(?:erence)?\.?\s*(?:no\.?)?\s*:?\s*)?(\d{12})\b|\bref(?:erence)?\.?\s*(?:no\.?)?\s*:?\s*(\d{12})\b/i;
 // "Avl Bal Rs 1.13", "AvlBal:Rs1234.56", "Bal INR 1,234.56", "CLR BAL 1800.63CR", "Final balance is Rs." (never a card's "Avl Lmt")
 const BAL = /\b(?:(?:avl|avail(?:able)?|clr|current|final)\.?\s*)?bal(?:ance)?\b\.?(?:\s*is)?\s*:?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?)/i;
 const SKIP = /\botp\b|one.?time.?password|requested money|has requested|collect request|will be (?:debited|credited)|is due|due (?:on|by)|declined|failed|unsuccessful|insufficient|e-?mandate (?:is )?(?:registered|set)|is scheduled on|maintain sufficient balance|successfully credited towards your .{0,40}card|settled in \d+ seconds|could not be processed|payment request|\bis revoked\b|block your .{0,40}for transactions|mandate is successfully created|mandate (?:is )?(?:created|registered)|refund (?:has been )?initiated|\bfolio\b|\boffers?\b.{0,40}\binterest\b|no salary credits/i;
@@ -49,10 +49,14 @@ export function parseDate(s) {
 // "UPI/433512345678/SWIGGY/swiggy@icici/Payment" -> "SWIGGY"
 // "UPI/6335…/ CAMPUS FOOD COURT/0000000A0" -> "CAMPUS FOOD COURT", "NEFT|HDFCN5202…148 ACME LTD" -> "ACME LTD".
 // Reference-like tokens (8+ chars containing a digit) and rail prefixes are dropped.
-export const cleanDesc = s =>
-  s.split(/[\/|]/)
+// A UPI reversal reads "UPI/REV/<original ref>/<your account>/<your UPI ID>/GO GRAB/…": skip markers like REV / COMPLAIN and
+// prefer a name over a UPI ID (a UPI ID is used only when it's the only name there is, e.g. a transfer to yourself).
+export const cleanDesc = s => {
+  const parts = s.split(/[\/|]/)
     .map(x => x.replace(/\b[a-z0-9]*\d[a-z0-9]{7,}\b/gi, ' ').replace(/^\s*(neft|imps|rtgs|upi)\b[-\s]*/i, '').replace(/[-\s]{2,}/g, ' ').replace(/^[-\s,]+|[-\s,]+$/g, ''))
-    .find(x => /[a-z]{3}/i.test(x) && !/^(upi|neft|imps|rtgs|bil|bpay|onl|mmt|ib|cam|payment.*)$/i.test(x)) ?? s.trim();
+    .filter(x => /[a-z]{3}/i.test(x) && !/^(upi|neft|imps|rtgs|bil|bpay|onl|mmt|ib|cam|rev|reversal|complain|payment.*)$/i.test(x));
+  return parts.find(x => !x.includes('@')) ?? parts[0] ?? s.trim();
+};
 
 // SC's SMS never name the bank; its helpline number (1800 258 6465) is the signature.
 // Which bank sent this? The SMS sender ID (e.g. "AX-HDFCBK") is the reliable signal; the text is the fallback, with UPI IDs
@@ -284,6 +288,9 @@ export function taught(t, learned = {}) {
   if (l?.cat === 'Friends') l = { ...l, friend: true }; // briefly a category; now a property of the payee
   return l && !l.deleted ? l : null;
 }
+// Statement rows saved before a parser fix keep their old reading; UPI reversals are re-read so they pair with their payment.
+export const reread = t => (t.src === 'stmt' && /^upi\/rev\//i.test(t.raw || '') ? { ...t, desc: cleanDesc(t.raw), ref: (m => m?.[1] || m?.[2])(t.raw.match(REF)) || t.ref } : t);
+
 export const isFriend = (t, learned) => !!taught(t, learned)?.friend;
 // Cash paid into your account (a deposit machine / branch): whose money it was can't be told from the message, so it's asked.
 export const isCashIn = t => t.dir === 'cr' && /\bcash\b|\bcam\b|\bcdm\b|cash ?dep/i.test(`${t.desc} ${t.raw || ''}`);

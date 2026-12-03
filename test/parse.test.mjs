@@ -3,7 +3,7 @@
 // Replace them with your real (redacted) messages and statement headers as they arrive.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSms, parseStatement, parseStatementFile, addTxn, parseDate, buildRules, categorise, merchantKey, isNoise, ownRules, vague, resolveAcct } from '../web/parse.js';
+import { parseSms, parseStatement, parseStatementFile, addTxn, parseDate, buildRules, categorise, merchantKey, isNoise, ownRules, vague, resolveAcct, cleanDesc } from '../web/parse.js';
 import { PROFILE as DEFAULTS } from './profile.mjs';
 import { enrich, summary, merge, streak, addDays, balances, sipCheck, friends, passThroughs } from '../web/budget.js';
 
@@ -447,6 +447,26 @@ test('funding one account from another to pay for something: the transfer is not
   const L = enrich(Object.fromEntries(sms.map(t => [t.id, t])), { ...DEFAULTS, selfMatch: 'john doe' });
   assert.deepEqual(L.map(t => [t.acct, t.dir, t.c]).sort(), [['ICICI-321', 'cr', 'Transfer'], ['ICICI-321', 'dr', 'Food'], ['SC-4567', 'dr', 'Transfer']]);
   assert.equal(summary(L, DEFAULTS, '2026-12-04').spentBefore, 500, 'counted once');
+});
+
+test('UPI reversal (SC statement "UPI/REV/…"): payee read correctly, paired with the original payment as a refund', () => {
+  const csv = ["Supervalue Savings a/c,'99912344567,INR,\"1,000.00 CR\"", '', 'Account transactions shown:,16/11/2026 To 16/11/2026', '',
+    '\tDate,Transaction,Currency,Deposit,Withdrawal,Running Balance',
+    '\t\t16/11/2026,"UPI/REV/600000000501/99912344567/JOHN.DOE@OKSBI/GO GRAB/SCBL0000001/COMPLAIN/600000000501/SCB 1, MAIN ROAD/",INR,"170.00","","1,000.00"',
+    '\t\t16/11/2026,"UPI/600000000501/ GO GRAB/PAYTM.D1234567890@PT",INR,"","170.00","830.00"'].join('\n');
+  const rows = parseStatementFile(csv), txns = {};
+  rows.forEach(r => addTxn(txns, r));
+  assert.deepEqual(rows.map(r => r.desc).sort(), ['GO GRAB', 'GO GRAB'], '"REV" is a marker, not the payee');
+  const L = enrich(txns, DEFAULTS), cr = L.find(t => t.dir === 'cr');
+  assert.deepEqual([cr.c, cr.refund], ['Food', true]);
+  assert.equal(summary(L, DEFAULTS, '2026-11-20').spentBefore, 0);
+  assert.equal(passThroughs(L).length, 0);
+  assert.equal(cleanDesc('UPI/600000000002/ 999900001321/JOHN.DOE@OKIC'), 'JOHN.DOE@OKIC', 'a UPI ID is used when it is the only name');
+  assert.equal(rows.find(r => r.dir === 'cr').ref, '600000000501', 'the reversal carries the original UPI reference');
+  // a reversal saved by an older version (payee "REV", no reference) is re-read and still pairs
+  const old = Object.fromEntries(Object.values(txns).map(t => [t.id, t.dir === 'cr' ? { ...t, desc: 'REV', ref: undefined } : t]));
+  const L2 = enrich(old, DEFAULTS);
+  assert.deepEqual([L2.find(t => t.dir === 'cr').desc, L2.find(t => t.dir === 'cr').refund], ['GO GRAB', true]);
 });
 
 test('merge is last-write-wins per record, tombstones sync', () => {

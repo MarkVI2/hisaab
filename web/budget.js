@@ -1,5 +1,5 @@
 // Budget math, transfer detection and vault merge. Pure functions, tested in test/parse.test.mjs.
-import { buildRules, categorise, localDate, merchantKey, isFriend, vague, taught, isCashIn } from './parse.js';
+import { buildRules, categorise, localDate, merchantKey, isFriend, vague, taught, isCashIn, reread } from './parse.js';
 
 // Neutral starting point for a new vault; onboarding (and Settings) fill in each person's own setup.
 // Internal names keep "stipend" (main income) and "contract" (side income); what you call them is incomeName / sideIncomeName.
@@ -54,7 +54,7 @@ function askAgain(t, learned) {
 
 export function enrich(txns, s, learned = {}) {
   const rules = buildRules(s);
-  const out = Object.values(txns).filter(t => !t.deleted)
+  const out = Object.values(txns).filter(t => !t.deleted).map(reread)
     .map(t => ({ ...t, c: (t.cat === 'Friends' ? 'Lending' : t.cat) || categorise(t, rules, learned), friend: isFriend(t, learned), vague: vague(t.desc, t.raw), cashIn: isCashIn(t), ask: !t.cat && (isCashIn(t) || askAgain(t, learned)) }));
   // Transfer candidates: anything not explained by you (manual/learned) or a merchant/sender rule. The "credit into stipend bank"
   // guess is weaker than a matching debit from your other account, so it doesn't block pairing.
@@ -71,7 +71,8 @@ export function enrich(txns, s, learned = {}) {
   const paired = new Set();
   const named = t => [s.stipendMatch, s.contractMatch].some(r => { try { return r && new RegExp(r, 'i').test(t.desc); } catch { return false; } });
   for (const c of out.filter(t => t.dir === 'cr' && !t.cat && !named(t)).sort((a, b) => a.date.localeCompare(b.date))) {
-    const d = out.find(d => d.dir === 'dr' && !paired.has(d.id) && d.acct === c.acct && Math.abs(d.amt - c.amt) < 0.005 && same(d, c)
+    // same payee, or the same UPI reference as the payment (a UPI reversal carries the original's reference)
+    const d = out.find(d => d.dir === 'dr' && !paired.has(d.id) && d.acct === c.acct && Math.abs(d.amt - c.amt) < 0.005 && (same(d, c) || (c.ref && c.ref === d.ref))
       && d.date <= c.date && Date.parse(c.date) - Date.parse(d.date) <= 7 * 864e5 && spendOf(d) > 0);
     if (d) { paired.add(d.id); Object.assign(c, { c: d.c, refund: true, ask: false }); }
   }
