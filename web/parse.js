@@ -1,14 +1,28 @@
 // Bank SMS + statement CSV parsing and categorising. Pure functions, tested in test/parse.test.mjs.
-// ponytail: regexes are generic heuristics tuned on sample ICICI / Standard Chartered formats.
+// ponytail: regexes are generic heuristics, tuned on real ICICI / Standard Chartered SMS and checked against the shapes of
+// ~40 Indian banks' messages (research notes only: no code or test data from other projects is included here).
 // Unparsed SMS are kept in the vault (doc.unparsed) so a new format never loses data; add a fixture + tweak when one shows up.
 
 const AMT = /(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)/i;
-const DR = /\b(?:debited|spent|paid|sent|withdrawn|transferred)\b/i;
-const CR = /\b(?:credited|received|deposited|refunded)\b/i;
-const ACC = /\b(?:a\/c|acct|account|acc|ac)\.?\s*(?:no\.?\s*)?[x*]*(\d{3,6})\b/i;
+// Direction: verbs ("debited"), or debit / credit used as a label ("Dr. INR 260", "UPI debit:", "CREDIT with amount", "an NEFT
+// credit of INR"), never the nouns in "credit card", "debit card" or a trailing "Bal Rs 2,000 CR".
+const DR = /(?<![a-z])(?:debited|spent|paid|sent|withdrawn|transferred|used at|dr\b\.?(?!\s*card)|debit(?=\s*[:\-]|\s+(?:with|of|for|by)\b))/i;
+const CR = /(?<![a-z])(?:credited|received|deposited|refunded|reversed|reversal|cr\b\.?(?=\s*(?:to|from|inr|rs|₹)\b)|credit(?=\s*[:\-]|\s+(?:with|of|for|in)\b))/i;
+// A spend in another currency: the only rupee figure is then usually the card limit, so don't guess.
+const FX = /\b(?:usd|eur|gbp|aed|sgd|aud|cad|jpy|chf|sar|thb|myr)\s*[\d,]+(?:\.\d+)?/i;
+// Outgoing transfer phrased as the other side being credited: "…has been credited to the HDFC A/c XX6956 of JANE DOE"
+const OUT = /credited to (?:the )?(?:[a-z]+ )?(?:a\/c|account)\s*(?:no\.?\s*)?[x*\d]+ of\b/i;
+// No debit/credit word at all: phrasings that only ever describe money going out
+const DR2 = /\bpayment of\b|thank you for using\b|\bdone at\b|\btransaction of\b.{0,60}\b(?:is successful|was made)\b|\bmade using your\b|\bamt:.{0,30}\bby\b|\btxn of\b.{0,40}\bat\b|\bfrom (?:your )?a\/?c\.?\s*(?:no\.?\s*)?[x*\d]+\s+to\b/i;
+// a/c XX1234, Acct XXX123, A/c No **1111, account 123xxxx7655, A/C 2134***12345, A/c X7477
+const ACC = /\b(?:a\/c|acct|account|acc|ac)\.?\s*(?:no\.?\s*)?(?:\d{0,6}[x*]+)?(\d{3,6})\b/i;
+// cards: "Credit Card ending 5667", "card xx5555", "CC 1111": spends go to a card account
+const CARD = /\b(?:card|cc)\b(?:\s*(?:no\.?|ending(?: with)?|xx+|\*+))*\s*[x*]*(\d{4})\b/i;
 const REF = /\bupi[\/:\s-]*(?:ref(?:erence)?\.?\s*(?:no\.?)?\s*:?\s*)?(\d{12})\b|\bref(?:erence)?\.?\s*(?:no\.?)?\s*:?\s*(\d{12})\b/i;
-const BAL = /\b(?:avl|avail(?:able)?)\.?\s*bal(?:ance)?\.?(?:\s*is)?\s*:?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?)/i;
-const SKIP = /\botp\b|one.?time.?password|requested money|has requested|collect request|will be (?:debited|credited)|is due|due (?:on|by)|declined|failed|unsuccessful|insufficient|e-?mandate (?:is )?(?:registered|set)|is scheduled on|maintain sufficient balance/i;
+// "Avl Bal Rs 1.13", "AvlBal:Rs1234.56", "Bal INR 1,234.56", "CLR BAL 1800.63CR", "Final balance is Rs." (never a card's "Avl Lmt")
+const BAL = /\b(?:(?:avl|avail(?:able)?|clr|current|final)\.?\s*)?bal(?:ance)?\b\.?(?:\s*is)?\s*:?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?)/i;
+const SKIP = /\botp\b|one.?time.?password|requested money|has requested|collect request|will be (?:debited|credited)|is due|due (?:on|by)|declined|failed|unsuccessful|insufficient|e-?mandate (?:is )?(?:registered|set)|is scheduled on|maintain sufficient balance|successfully credited towards your .{0,40}card|settled in \d+ seconds|could not be processed|payment request|\bis revoked\b|block your .{0,40}for transactions|mandate is successfully created|mandate (?:is )?(?:created|registered)|refund (?:has been )?initiated|\bfolio\b|\boffers?\b.{0,40}\binterest\b|no salary credits/i;
+const BAL_ONLY = /balance is (?:rs|inr|₹)|has avl bal of|account balance|available balance for/i; // balance alerts: noise only when nothing moved
 const DESC = [
   /;\s*([^.;]+?)\s+credited/i, // ICICI: "...; SWIGGY credited."
   /([\w.\-]+@[a-z]+)\b/i, // VPA
@@ -46,8 +60,17 @@ export const cleanDesc = s =>
 const BANKS = [
   ['ICICI', /icici/i], ['SC', /stan\s?ch|standard chartered|\bscb|\bsc ?bank|18002586465|\byour a\/c (?:no\.\s*)?x+\d+ is (?:debited|credited) for\b/i],
   ['HDFC', /hdfc/i], ['SBI', /\bsbi|state bank|cbssbi/i], ['AXIS', /axis ?b/i], ['KOTAK', /kotak/i], ['IDFC', /idfc/i], ['YES', /yes ?b(an)?k/i],
-  ['INDUSIND', /indusind|indusb/i], ['BOB', /bank of baroda|bobtxn|bobsms/i], ['PNB', /\bpnb|punjab national/i], ['CANARA', /canara|canbnk/i],
-  ['UNION', /union bank|unionb/i], ['AU', /\bau ?(small finance|bank)|aubank/i], ['FEDERAL', /federal bank|fedbnk/i], ['IDBI', /idbi/i],
+  ['INDUSIND', /indusind|indusb/i], ['BOB', /bank of baroda|bobtxn|bobsms|\bbaroda/i], ['PNB', /\bpnb|punjab national|punbn/i],
+  ['PSB', /punjab ?(&|and) ?sind|psbank|\bpsb\d/i], ['CANARA', /canara|canbnk/i], ['UNION', /union bank|unionb|\buboi/i],
+  ['AU', /\bau ?(small finance|bank)|aubank/i], ['FEDERAL', /federal bank|fedbnk|fedfib|fedsms/i], ['IDBI', /idbi/i],
+  ['CENTRAL', /central bank of india|centbk|\bcboi/i], ['IOB', /indian overseas|iobchn|\biob\b/i], ['INDIAN', /indian ?bank|indbnk|indianbk/i],
+  ['BOI', /\bbank of india|boiind|boibnk/i], ['UCO', /\buco[ -]|ucobnk|ucobank|uco bank/i], ['BANDHAN', /bandhan/i], ['EQUITAS', /equitas|equtas|equts/i],
+  ['UJJIVAN', /ujjivan/i], ['JANA', /jana ?(sfb|small)|janabk/i], ['SURYODAY', /suryoday|ssfbnk/i], ['UTKARSH', /utkarsh|utksfb/i],
+  ['SIB', /south indian bank|\bsib(sms|bank)?\b/i], ['KARNATAKA', /karnataka ?bank|kblbnk|ktkbank|karbank/i], ['KVB', /karur vysya|\bkvb/i],
+  ['TMB', /tamilnad mercantile|tmbank|- ?tmb\b/i], ['CUB', /city union|cubank|cubltd/i], ['DHANLAXMI', /dhanlaxmi|dhanbk/i],
+  ['SARASWAT', /saraswat|sarbnk/i], ['KERALA', /kerala gramin|kgbank|kelbnk/i], ['RBL', /\brbl\b|rblbnk/i], ['HSBC', /hsbc/i],
+  ['DBS', /\bdbs\b|dbsbnk/i], ['CITI', /citibank|\bciti\b/i], ['DOP', /india post|dopbnk|\bippb\b|\bdop-/i],
+  ['AIRTEL', /airtel payments|airbnk/i], ['JIO', /jio payments|jiopbs/i], ['SLICE', /\bslice\b|slcbnk|slceit/i], ['JUPITER', /jupiter|\bcsb bank|edge csb/i],
 ];
 export const BANK_NAMES = BANKS.map(([b]) => b);
 export const bankOf = (text, from = '') => {
@@ -60,17 +83,25 @@ const CP = /(?:credited to|debited from)\s+a\/c\s*(?:no\.?\s*)?[x*]*(\d{3,6})/i;
 
 export const idOf = t => (t.ref ? `upi:${t.ref}:${t.dir}` : `h:${t.acct}|${t.date}|${t.dir}|${t.amt}`);
 
-export const isNoise = text => SKIP.test(String(text)); // OTPs, collect requests, mandate notices: not transactions
+// OTPs, collect requests, mandate notices, balance-only alerts: not transactions
+export const isNoise = text => { const s = String(text).normalize('NFKC'); return SKIP.test(s) || (BAL_ONLY.test(s) && !DR.test(s) && !CR.test(s)); };
 
 export function parseSms(text, from = '', at = Date.now()) {
-  const s = String(text).replace(/\s+/g, ' ').trim();
-  const amt = s.match(AMT), dr = s.search(DR), cr = s.search(CR), bank = bankOf(s, from);
+  const s = String(text).normalize('NFKC').replace(/\s+/g, ' ').trim(); // NFKC: 𝗌𝗉𝖾𝗇𝗍 (styled letters some banks use) → spent
+  const amt = s.match(AMT), bank = bankOf(s, from);
+  let dr = s.search(DR), cr = s.search(CR);
+  if (dr < 0 && cr < 0) dr = s.search(DR2);
   if (SKIP.test(s) || !amt || (dr < 0 && cr < 0) || !bank) return null;
+  const fx = s.search(FX);
+  if (fx >= 0 && fx < s.search(AMT)) return null; // foreign-currency spend: left for you in "Unrecognised"
+  const out = OUT.test(s);
+  if (out) { dr = 0; cr = -1; }
+  const acctNo = out ? undefined : s.match(ACC)?.[1], card = !acctNo && !out && s.match(CARD)?.[1];
   const t = {
     date: parseDate(s) || localDate(at),
     amt: num(amt[1]),
     dir: cr < 0 || (dr >= 0 && dr < cr) ? 'dr' : 'cr',
-    acct: `${bank}-${s.match(ACC)?.[1] ?? '?'}`,
+    acct: card ? `${bank}-CARD${card}` : `${bank}-${acctNo ?? '?'}`,
     cp: s.match(CP)?.[1],
     desc: cleanDesc(DESC.map(re => s.match(re)?.[1]).find(Boolean) ?? (s.match(CP) ? 'A/c ' + s.match(CP)[1] : s.slice(0, 40))),
     ref: (m => m?.[1] || m?.[2])(s.match(REF)) || undefined,
@@ -204,7 +235,7 @@ export function addTxn(txns, t) {
 export function buildRules(s) {
   const rx = (r, c) => { try { const x = new RegExp(r, 'i'); return r && c ? [[(t, text) => x.test(text), c]] : []; } catch { return []; } };
   // Salary-style transfers (NEFT/IMPS/RTGS, i.e. not UPI) into the stipend / contract bank.
-  const bank = b => t => !!b && t.dir === 'cr' && String(t.acct).startsWith(b + '-') && !/\bupi\b|cash dep|^cam\/|\bnach\b|dividend|\bint\.?\s?pd\b|interest|refund|reversal|cashback|reject|zerodha|monarch|nsdl|broking/i.test(`${t.desc} ${t.raw || ''}`);
+  const bank = b => t => !!b && t.dir === 'cr' && String(t.acct).startsWith(b + '-') && !/\bupi\b|\bcash\b|\bcam\b|\bcdm\b|\bnach\b|dividend|\bint\.?\s?pd\b|interest|refund|reversal|cashback|reject|zerodha|monarch|nsdl|broking/i.test(`${t.desc} ${t.raw || ''}`);
   return [
     ...rx(s.selfMatch, 'Transfer').map(r => [...r, 'base']), // your own name as banks print it: money to/from yourself
     ...rx(s.stipendMatch, 'Income:Stipend'),
@@ -221,7 +252,9 @@ export function buildRules(s) {
 // Long digit runs (reference numbers) dropped; short ones kept so "A/c 0053" and "A/c 0051" stay different payees.
 export const merchantKey = desc => String(desc ?? '').toLowerCase().replace(/\d{5,}/g, ' ').replace(/[^a-z0-9@.]+/g, ' ').trim();
 // Built-in Indian merchant list: first match wins, so specific lines come first (Instamart is groceries before Swiggy is food).
-export const BUILTIN_RULES = `bse ?star|mf utilit|mirae|ppfas|parag parikh|\\bmf\\b|\\bcams\\b|kfin|mutual fund => Invest:MF
+export const BUILTIN_RULES = `\\batm\\b|cash withdrawal|cash wdl|\\bcwdr?\\b|nfs ?cash|\\bnfs\\b => Cash
+credit ?card (?:bill|payment)|card ?bill|\\bcc ?(?:bill|payment)|\\bcred\\b|cred ?club|\\bcheq\\b|sbi ?card|\\bonecard\\b|slice ?bill => Transfer
+bse ?star|mf utilit|mirae|ppfas|parag parikh|\\bmf\\b|\\bcams\\b|kfin|mutual fund => Invest:MF
 zerodha|monarch|indian clearing|\\biccl\\b|nse clearing|upstox|groww|angel ?one|\\bdhan\\b => Invest:Stocks
 emergency => Invest:Emergency
 \\bmovies?\\b|netflix|spotify|hotstar|jiocinema|prime ?video|youtube|apple\\.com|google ?play|bookmyshow|\\bpvr\\b|inox|district|steam|playstation|sonyliv|zee5|gaana => Entertainment
@@ -238,7 +271,7 @@ amazon|flipkart|myntra|ajio|meesho|nykaa|tata ?cliq|croma|reliance digital|decat
 // Settings used to store a full copy of the built-in list; such a copy is ignored so built-in improvements reach you.
 export const ownRules = s => (/swiggy\|zomato/.test(s?.rules || '') ? '' : s?.rules || '');
 
-const TWO_WAY = new Set(['Transfer', 'Lending']);
+const TWO_WAY = new Set(['Transfer', 'Lending', 'Pass-through']);
 // Income:* only for credits; investing goes both ways (funding a trading account / a payout back from it)
 const fits = (c, t) => TWO_WAY.has(c) || c.startsWith('Invest:') || c.startsWith('Income:') === (t.dir === 'cr');
 
@@ -252,6 +285,8 @@ export function taught(t, learned = {}) {
   return l && !l.deleted ? l : null;
 }
 export const isFriend = (t, learned) => !!taught(t, learned)?.friend;
+// Cash paid into your account (a deposit machine / branch): whose money it was can't be told from the message, so it's asked.
+export const isCashIn = t => t.dir === 'cr' && /\bcash\b|\bcam\b|\bcdm\b|cash ?dep/i.test(`${t.desc} ${t.raw || ''}`);
 
 // The bank didn't say who this was: only a bank's name ("YES BANK"), a masked UPI ID ("XX8885@ptyes"), or a bare code
 // ("BIL*BPAY*0012"). Nothing to learn from, so these are asked about one payment at a time.

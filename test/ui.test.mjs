@@ -330,6 +330,49 @@ test('learning: the app spots a likely salary from imported credits and asks; Ye
   assert.doesNotMatch(text(views.today()), /Is NEFT ACME/);
 });
 
+test('pass-through: the card asks once; Yes takes the money out of spending, No stops asking', async () => {
+  const mk = () => [tx('c1', today, 2000, 'cr', 'CAM* *CA'), tx('c2', today, 1000, 'cr', 'CAM* *CA'), tx('o', today, 3000, 'dr', 'JOHN SMITH', { cat: 'Gifts' })];
+  await fresh(mk());
+  S.tab = 'today';
+  assert.match(text(views.today()), /₹3,000.00\/- came in \(2 credits, same day\) and ₹3,000.00\/- went to JOHN SMITH/);
+  assert.ok(views.txns().includes('data-pass="yes"'), 'also on Activity');
+  await tap({ pass: 'yes', id: 'o' });
+  assert.deepEqual(list().map(t => t.c).sort(), ['Pass-through', 'Pass-through', 'Pass-through']);
+  assert.match(text(views.txns()), /Spent ₹0/);
+  assert.doesNotMatch(text(views.today()), /came in/);
+  await fresh(mk());
+  await tap({ pass: 'no', id: 'o' });
+  assert.doesNotMatch(text(views.txns()), /came in/);
+  assert.equal(list().find(t => t.id === 'o').c, 'Gifts', 'No leaves things as they were');
+});
+
+test('cash: an ATM withdrawal is Cash spending; a deposit asks whose cash it was; "my own cash" lowers cash spending', async () => {
+  await fresh([tx('w', today, 2000, 'dr', 'ATM WDL NFS CASH'), tx('d', today, 500, 'cr', 'CAM* *CASH DEP')]);
+  assert.equal(list().find(t => t.id === 'w').c, 'Cash');
+  assert.match(text(views.txns()), /Spent ₹2,000/);
+  await tap({ act: 'sort' });
+  assert.equal(S.sheet.ids[0], 'd', 'the deposit is asked about');
+  const h = text(sheet());
+  assert.ok(h.includes('Whose cash was it?') && h.includes('My own cash') && h.includes("A friend's, passed on") && h.includes('Income / gift'));
+  assert.ok(!sheet().includes('data-who='), 'no "who is this payee" step for a cash machine');
+  await tap({ pick: 'Cash' }, true);
+  assert.match(text(views.txns()), /Spent ₹1,500/, '2,000 out − 500 of it back');
+  assert.equal(Object.keys(S.doc.learned).length, 0, 'nothing learned from a cash machine');
+});
+
+test('unrecognised messages are re-checked on open: a duplicate of an existing payment, or a newly understood one, leaves the list', async () => {
+  const sms = 'ICICI Bank Acct XX321 debited for Rs 85.00 on 02-Dec-26; S R Mart credited. UPI:600000000301. Call 18002662 for dispute.';
+  const newer = 'ICICI Bank Acct XX321 debited for Rs 40.00 on 02-Dec-26; Go Grab credited. UPI:600000000302. Call 18002662 for dispute.';
+  await fresh([tx('a', '2026-12-02', 85, 'dr', 'S R Mart', { ref: '600000000301', id: 'upi:600000000301:dr' })]);
+  S.doc.txns = { 'upi:600000000301:dr': { ...S.doc.txns.a, id: 'upi:600000000301:dr' } };
+  S.doc.unparsed = { u1: { text: sms, from: '', at: 1, updatedAt: 1 }, u2: { text: newer, from: '', at: 2, updatedAt: 1 }, u3: { text: 'something odd', from: 'X', at: 3, updatedAt: 1 } };
+  app.reset();
+  assert.equal(app.recheckUnparsed(), 2);
+  assert.deepEqual(Object.entries(S.doc.unparsed).filter(([, u]) => !u.deleted).map(([k]) => k), ['u3'], 'only the truly unknown one stays');
+  assert.equal(list().filter(t => t.desc === 'S R Mart').length, 1, 'no duplicate');
+  assert.ok(list().some(t => t.desc === 'Go Grab'), 'the newly understood one is added');
+});
+
 test('every screen renders without undefined / NaN', async () => {
   await fresh([tx('a', today, 120, 'dr', 'Go Grab'), tx('b', today, 13333, 'cr', 'NEFT ACME', { acct: 'SC-4567' })]);
   for (const v of Object.keys(views)) assert.doesNotMatch(views[v](), /undefined|NaN|\[object/, v);

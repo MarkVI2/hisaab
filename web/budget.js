@@ -1,5 +1,5 @@
 // Budget math, transfer detection and vault merge. Pure functions, tested in test/parse.test.mjs.
-import { buildRules, categorise, localDate, merchantKey, isFriend, vague, taught } from './parse.js';
+import { buildRules, categorise, localDate, merchantKey, isFriend, vague, taught, isCashIn } from './parse.js';
 
 // Neutral starting point for a new vault; onboarding (and Settings) fill in each person's own setup.
 // Internal names keep "stipend" (main income) and "contract" (side income); what you call them is incomeName / sideIncomeName.
@@ -26,9 +26,9 @@ export const DEFAULTS = {
 };
 
 // Picking one of these marks only that payment; it never teaches the payee (a gift from a shop you normally eat at).
-export const ONE_OFF = new Set(['Gifts', 'Other']);
+export const ONE_OFF = new Set(['Gifts', 'Other', 'Pass-through']);
 
-export const CATS = ['Food', 'Groceries', 'Transport', 'Travel', 'Shopping', 'Bills', 'Entertainment', 'Education', 'Health', 'Rent', 'Gifts', 'Other', 'Transfer', 'Lending',
+export const CATS = ['Food', 'Groceries', 'Transport', 'Travel', 'Shopping', 'Bills', 'Entertainment', 'Education', 'Health', 'Rent', 'Gifts', 'Cash', 'Other', 'Transfer', 'Lending', 'Pass-through',
   'Invest:MF', 'Invest:Stocks', 'Invest:Emergency', 'Income:Stipend', 'Income:Contract', 'Income:Other'];
 
 // Debit + credit of the same amount between two different own accounts within a day = internal transfer.
@@ -55,7 +55,7 @@ function askAgain(t, learned) {
 export function enrich(txns, s, learned = {}) {
   const rules = buildRules(s);
   const out = Object.values(txns).filter(t => !t.deleted)
-    .map(t => ({ ...t, c: (t.cat === 'Friends' ? 'Lending' : t.cat) || categorise(t, rules, learned), friend: isFriend(t, learned), vague: vague(t.desc, t.raw), ask: !t.cat && askAgain(t, learned) }));
+    .map(t => ({ ...t, c: (t.cat === 'Friends' ? 'Lending' : t.cat) || categorise(t, rules, learned), friend: isFriend(t, learned), vague: vague(t.desc, t.raw), cashIn: isCashIn(t), ask: !t.cat && (isCashIn(t) || askAgain(t, learned)) }));
   // Transfer candidates: anything not explained by you (manual/learned) or a merchant/sender rule. The "credit into stipend bank"
   // guess is weaker than a matching debit from your other account, so it doesn't block pairing.
   const weak = buildRules({ ...s, stipendBank: '', contractBank: '' }), loose = new Set(['Other', 'Income:Other']);
@@ -76,12 +76,34 @@ export const withDefaults = (s = {}) => ({ ...DEFAULTS, ...(s.stipendBank && !('
 
 // Spending = debits in spending categories. A credit in one (a refund, a friend paying back their share of dinner) reduces it.
 // Lending (money lent / borrowed / repaid between you and a friend), transfers, investing and income are not spending.
-const notSpend = c => c === 'Transfer' || c === 'Lending' || /^(Invest|Income):/.test(c);
+// Pass-through: someone else's money moving through your account (a friend deposits cash, you send it on by UPI).
+const notSpend = c => c === 'Transfer' || c === 'Lending' || c === 'Pass-through' || /^(Invest|Income):/.test(c);
 export const spendOf = t => (notSpend(t.c) ? 0 : t.dir === 'dr' ? t.amt : -t.amt);
 export const isSpend = t => spendOf(t) !== 0;
 export const sumSpend = a => a.reduce((x, t) => x + spendOf(t), 0);
 
 // Running balance per friend (+ = they owe you). A name a bank cut short (ICICI: 10 chars) joins the full one.
+// Money that came in and went straight back out: a payment out matched by credits into the same account, same total,
+// within 3 days before it (e.g. two cash deposits of 2,000 + 1,000, then 3,000 by UPI to a friend). Only ever a suggestion.
+// Credits considered: cash deposits, friends, unknown senders (never your salary, transfers or refunds you've sorted).
+export function passThroughs(list, dismissed = []) {
+  const day = 864e5, out = [], used = new Set();
+  const inOk = t => t.dir === 'cr' && (t.c === 'Income:Other' || t.c === 'Lending') && (!t.cat || t.cat === 'Lending');
+  const outOk = t => t.dir === 'dr' && !dismissed.includes(t.id) && t.c !== 'Pass-through' && !/^(Transfer|Invest:)/.test(t.c);
+  for (const d of [...list].filter(outOk).sort((a, b) => a.date.localeCompare(b.date))) {
+    const near = list.filter(c => inOk(c) && !used.has(c.id) && c.acct === d.acct && c.date <= d.date && Date.parse(d.date) - Date.parse(c.date) <= 3 * day);
+    // one credit of the same amount, or all of one day's credits adding up to it
+    const one = near.find(c => Math.abs(c.amt - d.amt) < 0.005);
+    const byDay = Object.values(Object.groupBy?.(near, c => c.date) ?? near.reduce((g, c) => ((g[c.date] ??= []).push(c), g), {}));
+    const many = byDay.find(g => g.length > 1 && g.length <= 4 && Math.abs(g.reduce((a, c) => a + c.amt, 0) - d.amt) < 0.005);
+    const ins = one ? [one] : many;
+    if (!ins) continue;
+    ins.forEach(c => used.add(c.id));
+    out.push({ out: d, ins });
+  }
+  return out;
+}
+
 export function friends(list) {
   const groups = [];
   for (const t of list) {

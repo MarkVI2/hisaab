@@ -80,8 +80,14 @@ The first import also lets the app learn: it spots your likely salary from repea
 
 - **Spending money:** the main income you received **last month** sets this month's budget. A salary paid on the 31st funds the next month; one that arrives late, on the 1st–5th, still counts for that month. Your spending budget is X% of it (30% by default), spread evenly over the days left. Spend less one day and the rest of the month gets a little more.
 - **Invest pool:** the rest of that income, plus side income such as freelance (not spent by default). It goes to a fixed mutual-fund amount first, then stocks/ETFs and an emergency fund, by the % you choose. Payments to your broker count as investing; payouts back from it count against the target.
+- **Cash:** an ATM withdrawal counts as spending (category Cash) when the money leaves the bank, because few people log every cash purchase. When cash is paid *into* your account, the app asks whose it was:
+  - **My own cash:** unspent cash going back, so it lowers your cash spending
+  - **A friend's, passed on:** pass-through
+  - **Lent / repaid:** lending
+  - **Income / gift:** e.g. you were paid in cash
 - **Not spending, not income:**
   - transfers between your own accounts
+  - **pass-through**: someone else's money moving through your account, e.g. a friend deposits cash and you send it on by UPI. The app spots money that comes in and goes straight back out (same total, same account, within 3 days) and asks; it never decides alone
   - lending to and repayments from friends
   - investing
   - refunds, dividends and interest
@@ -100,12 +106,18 @@ The first import also lets the app learn: it spots your likely salary from repea
 - ICICI: SMS, plus XLS statements
 - Standard Chartered: SMS, plus TXT, CSV and PDF statements
 
-**Recognised by sender ID / name:** HDFC, SBI, Axis, Kotak, IDFC First, Yes, IndusInd, Bank of Baroda, PNB, Canara, Union, AU, Federal, IDBI. Their SMS go through a general parser that handles most "Rs X debited from a/c XX1234 … UPI Ref …" formats.
+**Recognised:** about 45 Indian banks, small-finance banks, payments banks and cards, mainly by SMS sender ID (e.g. `HDFCBK`, `SBIINB`, `KOTAKB`, `CANBNK`):
+- HDFC, SBI, Axis, Kotak, IDFC First, Yes, IndusInd, Bank of Baroda, PNB, Punjab & Sind, Canara, Union, Bank of India, Central Bank, Indian Bank, IOB, UCO, IDBI
+- Federal, South Indian, Karnataka, Karur Vysya, Tamilnad Mercantile, City Union, Dhanlaxmi, Saraswat, Kerala Gramin, RBL
+- AU, Equitas, Ujjivan, Jana, Suryoday, Utkarsh, Bandhan, HSBC, DBS, Citi, India Post, Airtel and Jio Payments Bank, Slice, Jupiter
 
-**If a message isn't understood**, it lands in Settings → Unrecognised messages, and nothing is lost. To add support:
-1. Add a line to `BANKS` in `web/parse.js`.
-2. Put the anonymised SMS into `test/parse.test.mjs`, with fake names, amounts and reference numbers.
-3. Run `npm test`.
+The parser was checked against the message *shapes* of about 40 of these banks (verbs like "debited", labels like "Dr." / "UPI debit:", masked account styles, credit-card spends). About 98% of those are read correctly. Foreign-currency card spends are deliberately left for you to check.
+
+- **Credit cards:** card spends go to a card account (`HDFC-CARD5555`). Paying the card bill from your bank, directly or through CRED, counts as a transfer, so nothing is counted twice.
+- **If a message isn't understood**, it lands in Settings → Unrecognised messages, and nothing is lost. To add support:
+  1. Add a line to `BANKS` in `web/parse.js`.
+  2. Put an anonymised example into `test/parse.test.mjs`, with fake names, amounts and reference numbers.
+  3. Run `npm test`.
 
 ## Development
 

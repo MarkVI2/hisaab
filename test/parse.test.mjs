@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseSms, parseStatement, parseStatementFile, addTxn, parseDate, buildRules, categorise, merchantKey, isNoise, ownRules, vague, resolveAcct } from '../web/parse.js';
 import { PROFILE as DEFAULTS } from './profile.mjs';
-import { enrich, summary, merge, streak, addDays, balances, sipCheck, friends } from '../web/budget.js';
+import { enrich, summary, merge, streak, addDays, balances, sipCheck, friends, passThroughs } from '../web/budget.js';
 
 const SMS = [
   ['ICICI Bank Acct XX123 debited for Rs 1,250.00 on 01-Dec-26; SWIGGY credited. UPI:433512345678. Call 18002662 for dispute. SMS BLOCK 123 to 9215676766.', 'AD-ICICIB',
@@ -360,6 +360,68 @@ test('settings keep only your own rules; an old saved copy of the built-in list 
   const oldCopy = { ...DEFAULTS, rules: 'swiggy|zomato|blinkit => Food\namazon => Shopping' }; // what Settings used to save
   assert.equal(ownRules(oldCopy), '');
   assert.equal(categorise({ desc: 'S R Mart', raw: '', dir: 'dr' }, buildRules(oldCopy)), 'Groceries', 'built-in list still applies');
+});
+
+// Message shapes of ~40 Indian banks / cards / wallets, written from scratch with fake values (sender IDs are the banks' real
+// public SMS headers). [sms, sender, expected { dir, amt, acct, desc? }] — or null when it is not a transaction.
+const SHAPES = [
+  ['Mr John Doe, Acct XXX321 Dr. INR 260.00 on 06/07/26 to CORNER STORE; UPI: 600000000201; Bal INR 1,234.56.Not you? SMS BLOCKUPI to 9999999999-CanaraBank', 'AD-CANBNK', { dir: 'dr', amt: 260, acct: 'CANARA-321', desc: 'CORNER STORE', bal: 1234.56 }],
+  ['Rs.80.00 Dr. from A/c XX123456 on 12-11-2026. AvlBal:Rs1234.56. Ref:600000000202 -Bank of Baroda', 'BOBTXN', { dir: 'dr', amt: 80, acct: 'BOB-123456' }],
+  ['Cr INR 5,000.00 to A/c X4541 12-MAY-2026', 'AUBANK', { dir: 'cr', amt: 5000, acct: 'AU-4541' }],
+  ['UPI debit:Rs.599.00 A/c X7777, 16-10-26 16:25:29 RRN: 600000000203 Bal:Rs.2345.89 -South Indian Bank', 'SIBSMS', { dir: 'dr', amt: 599, acct: 'SIB-7777' }],
+  ['Account No. XXXXXXXX1234 CREDIT with amount Rs. 550.00 on 02-03-2026. Balance: Rs.4000.00. [S600000204]', 'DOPBNK', { dir: 'cr', amt: 550, acct: 'DOP-1234' }],
+  ['John Doe, there is an NEFT credit of INR 48,000.00 in your account 123xxxx7655 on 1/11/2026.Available Balance:INR 97,000.00 -StanChart', 'SCBANK', { dir: 'cr', amt: 48000, acct: 'SC-7655' }],
+  ['Hi,Rs.1100credited in your A/c XX3223 on 15JAN2026 13:03:07 using cash deposit machine. Bal: Rs.1181.90', 'FEDBNK', { dir: 'cr', amt: 1100, acct: 'FEDERAL-3223' }],
+  ['Rs.90.00 𝗌𝗉𝖾𝗇𝗍 𝗈𝗇 𝗒𝗈𝗎𝗋 𝖲𝖡𝖨 𝖢𝗋𝖾𝖽𝗂𝗍 𝖢𝖺𝗋𝖽 𝖾𝗇𝖽𝗂𝗇𝗀 5667 at GOURMET CAFE on 13/02/26.', 'SBICRD', { dir: 'dr', amt: 90, acct: 'SBI-CARD5667', desc: 'GOURMET CAFE' }],
+  ['Spent INR 1568 using Axis Bank Card no. XX1234 on 24-10-26 11:07:10 IST at BLINKIT. Avl limit: INR 50000', 'AXISBK', { dir: 'dr', amt: 1568, acct: 'AXIS-CARD1234', desc: 'BLINKIT' }],
+  ['Transaction Reversed!On HDFC Bank CREDIT Card xx5555 Amt: Rs.862.16 By AMAZON On 2026-08-21', 'HDFCBK', { dir: 'cr', amt: 862.16, acct: 'HDFC-CARD5555' }],
+  ['A transaction of Rs. 2,379.11 was made using your HDFC Bank Credit Card ending 4321 at shop.pay@axis via UPI 600000000205 on 16/11/26', 'HDFCBK', { dir: 'dr', amt: 2379.11, acct: 'HDFC-CARD4321' }],
+  ['Your A/c No.XXXX1111 is debited with Rs.487.21 on 09-10-2026 06:19 PM and UTIB A/c linked to corner.shop@axl is credited (UPI Ref.600000000206).Current AVBL bal is Rs.1234.73 - TMB', 'TMBANK', { dir: 'dr', amt: 487.21, acct: 'TMB-1111', desc: 'corner.shop@axl' }],
+  ['John Doe, Your acct XX005 is credited with INR 8.00 on 13-Jun-26 from NPCI BHIM. UPI Ref no 600000000207 . JANA SFB', 'JANABK', { dir: 'cr', amt: 8, acct: 'JANA-005' }],
+  ['A/c XX1234 Debited with Rs.2000.00 on 21-09-2026 by UCO-UPI.Avl Bal Rs.11111.11', 'UCOBNK', { dir: 'dr', amt: 2000, acct: 'UCO-1234', bal: 11111.11 }],
+  ['PSB600000000208 A/C No **1111 Credited with Rs 500--NEFT/ACME SCHOOL (CLR BAL 1800.63CR)(19-03-2026 06:51:51) Punjab&Sind Bank', 'PSBANK', { dir: 'cr', amt: 500, acct: 'PSB-1111' }],
+  ['Rs 553.00 spent on your Suryoday SFB CC 1111 on 20-10-2026 at 23:38:50. Avl Lmt 41628.18', 'SSFBNK', { dir: 'dr', amt: 553, acct: 'SURYODAY-CARD1111' }],
+  ['HSBC: Dear HSBC Customer, your NEFT transaction with reference number HSBCN600000209 for INR 1,500.00 has been credited to the HDFC A/c XXXXXXXXXX6956 of JANE ROE on 01-01-2026.', 'HSBCIN', { dir: 'dr', amt: 1500, acct: 'HSBC-?' }],
+  // not transactions
+  ['Payment of Rs.5000 has been successfully credited towards your ICICI Bank Credit Card. Your payment was settled in 3 seconds - CRED', 'CREDIN', null],
+  ['Your UPI-Mandate is successfully created towards Google for Rs.1500.00 from A/c No.XXXXXX4356.', 'PNBSMS', null],
+  ['Your A/C 2134***12345 has Avl BAL of INR 1,234.56 as on 05/10/26 04:10 AM. - IndusInd Bank', 'INDUSB', null],
+  ['Payment request of INR 500.00 from merchant@upi. Ignore if already paid.', 'YESBNK', null],
+  ['UPI AutoPay for StreamCo from slice a/c XX2743 for Rs. 1,999 is revoked.', 'SLCEIT', null],
+  ['USD 11.80 spent using ICICI Bank Card XX7004 on 03-Sep-26 on CODE TOOLS. Avl Limit: INR 1,95,899.53.', 'ICICIT', null],
+];
+
+test('message shapes of ~40 Indian banks: direction, amount, account (incl. cards), payee; non-transactions ignored', () => {
+  for (const [sms, from, want] of SHAPES) {
+    const t = parseSms(sms, from);
+    if (want === null) { assert.equal(t, null, sms); continue; }
+    assert.ok(t, `not parsed: ${sms}`);
+    for (const [k, v] of Object.entries(want)) assert.equal(t[k], v, `${k} in: ${sms}`);
+  }
+  // paying a card bill from the bank is a transfer (the card's own spends are the spending)
+  const pay = parseSms('ICICI Bank Acct XX321 debited for Rs 5000.00 on 05-Dec-26; CRED Club credited. UPI:600000000210.', 'ICICIT');
+  assert.equal(enrich({ p: pay }, DEFAULTS)[0].c, 'Transfer');
+});
+
+test('pass-through: cash deposits passed on to a friend are suggested, and once confirmed are neither spending nor income', () => {
+  const T = Object.fromEntries([
+    tx('c1', '2026-12-02', 2000, 'cr', 'ICICI-321', 'CAM* *CA'), tx('c2', '2026-12-02', 1000, 'cr', 'ICICI-321', 'CAM* *CA'), // friend deposits cash
+    { ...tx('o', '2026-12-02', 3000, 'dr', 'ICICI-321', 'JOHN SMITH'), cat: 'Gifts' }, // you send it on by UPI
+    tx('n', '2026-12-04', 450, 'dr', 'ICICI-321', 'Go Grab'), // unrelated
+  ].map(t => [t.id, t]));
+  const L = enrich(T, DEFAULTS), p = passThroughs(L);
+  assert.equal(p.length, 1);
+  assert.deepEqual([p[0].out.id, p[0].ins.map(c => c.id).sort()], ['o', ['c1', 'c2']], 'two deposits adding up to the payment');
+  assert.equal(passThroughs(L, ['o']).length, 0, '"No" is remembered');
+  const before = summary(L, DEFAULTS, '2026-12-05').spentBefore;
+  for (const id of ['o', 'c1', 'c2']) T[id] = { ...T[id], cat: 'Pass-through' };
+  const L2 = enrich(T, DEFAULTS), after = summary(L2, DEFAULTS, '2026-12-05');
+  assert.deepEqual([before, after.spentBefore], [3450, 450], 'the 3,000 is no longer spending');
+  assert.equal(passThroughs(L2).length, 0);
+  // a salary credit followed by a same-amount payment is never suggested
+  const S2 = { ...DEFAULTS, stipendMatch: 'acme' };
+  const L3 = enrich(Object.fromEntries([tx('s', '2026-12-01', 5000, 'cr', 'SC-4567', 'NEFT ACME LTD'), tx('r', '2026-12-02', 5000, 'dr', 'SC-4567', 'LANDLORD')].map(t => [t.id, t])), S2);
+  assert.equal(passThroughs(L3).length, 0);
 });
 
 test('merge is last-write-wins per record, tombstones sync', () => {

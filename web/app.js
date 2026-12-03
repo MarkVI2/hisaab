@@ -1,6 +1,6 @@
 import * as C from './crypto.js';
-import { parseSms, parseStatementFile, parseRows, resolveAcct, addTxn, idOf, BANK_NAMES, localDate, merchantKey, isNoise, ownRules, taught, vague } from './parse.js';
-import { DEFAULTS, withDefaults, CATS, ONE_OFF, friends, enrich, summary, merge, isSpend, spendOf, sumSpend, streak, addDays, balances, sipCheck } from './budget.js';
+import { parseSms, parseStatementFile, parseRows, resolveAcct, addTxn, idOf, BANK_NAMES, localDate, merchantKey, isNoise, ownRules, taught, vague, isCashIn } from './parse.js';
+import { DEFAULTS, withDefaults, CATS, ONE_OFF, friends, passThroughs, enrich, summary, merge, isSpend, spendOf, sumSpend, streak, addDays, balances, sipCheck } from './budget.js';
 import { ic } from './icons.js';
 
 // ---- tiny IndexedDB key/value (CryptoKey objects are stored as non-extractable handles) ----
@@ -32,7 +32,7 @@ const sumAmt = a => a.reduce((x, t) => x + t.amt, 0);
 
 // Icon + colour slot per category. Slots follow the entity (never rank). Slot 0 = neutral grey; those fold into "Other" in the chart.
 const CAT = { Food: ['food', 1], Groceries: ['grocery', 3], Transport: ['car', 2], Travel: ['plane', 7], Shopping: ['bag', 5], Bills: ['bolt', 4],
-  Entertainment: ['play', 8], Education: ['book', 6], Health: ['heart', 0], Rent: ['home', 0], Gifts: ['gift', 0], Lending: ['users', 0], Other: ['receipt', 0], Transfer: ['swap', 0],
+  Entertainment: ['play', 8], Education: ['book', 6], Health: ['heart', 0], Rent: ['home', 0], Gifts: ['gift', 0], Lending: ['users', 0], 'Pass-through': ['swap', 0], Cash: ['wallet', 0], Other: ['receipt', 0], Transfer: ['swap', 0],
   'Invest:MF': ['sprout', 0], 'Invest:Stocks': ['trend', 0], 'Invest:Emergency': ['shield', 0],
   'Income:Stipend': ['cap', 0], 'Income:Contract': ['case', 0], 'Income:Other': ['in', 0] };
 const icon = c => ic(CAT[c]?.[0] ?? 'tag');
@@ -68,6 +68,22 @@ function change(fn) {
 }
 
 // ---- sync: pull vault, drain inbox, push with optimistic version check ----
+// Messages once not understood get another go with today's parser on every open; the ones it now reads leave the list.
+function recheckUnparsed() {
+  const known = [...new Set(Object.values(S.doc.txns).map(x => x.acct))], now = Date.now();
+  let n = 0;
+  for (const [k, u] of Object.entries(S.doc.unparsed || {})) {
+    if (u.deleted) continue;
+    const t = isNoise(u.text) ? null : ownAccount(parseSms(u.text, u.from, u.at), known);
+    if (!t && !isNoise(u.text)) continue;
+    if (t) addTxn(S.doc.txns, t);
+    S.doc.unparsed[k] = { deleted: true, updatedAt: now };
+    n++;
+  }
+  if (n) { S.dirty = true; view = null; }
+  return n;
+}
+
 let syncing = false, inflight = null;
 // Callers share one in-flight sync, so pull-to-refresh can wait for a sync that was already running.
 const sync = () => (inflight ??= syncNow().finally(() => (inflight = null)));
@@ -81,11 +97,12 @@ async function syncNow() {
       if (v.ver !== S.ver) { S.doc = merge(await C.decrypt(S.encKey, v.blob), S.doc); S.doc.settings = withDefaults(S.doc.settings); S.ver = v.ver; view = null; }
     };
     await pull();
+    recheckUnparsed();
     const inbox = await (await api('/inbox')).json(), known = [...new Set(Object.values(S.doc.txns).map(x => x.acct))];
     for (const m of inbox) {
       try {
         const msg = await C.open(S.doc.inbox.priv, m.sealed), t = ownAccount(parseSms(msg.text, msg.from, msg.at), known);
-        if (t && addTxn(S.doc.txns, t)) fresh.push(t.id);
+        if (t) { if (addTxn(S.doc.txns, t)) fresh.push(t.id); } // understood (a duplicate of one already here is simply skipped)
         else if (msg.text.trim() && !isNoise(msg.text)) (S.doc.unparsed ??= {})[`${msg.at}-${m.id}`] = { ...msg, updatedAt: Date.now() };
         S.dirty = true; view = null;
       } catch (e) { console.warn('inbox item', m.id, e); }
@@ -158,6 +175,16 @@ function incomeGuess(L, s) {
   }
   return Object.values(by).sort((a, b) => b.months.size - a.months.size || b.total - a.total)[0] ?? null;
 }
+// "₹3,000 came in and went straight back out": ask whether it was someone else's money passing through.
+const passCard = L => {
+  const p = passThroughs(L, S.doc.settings.notPass || [])[0];
+  if (!p) return '';
+  const inTotal = p.ins.reduce((a, c) => a + c.amt, 0), from = p.ins.length > 1 ? `${p.ins.length} credits` : esc(p.ins[0].desc);
+  return `<div class="insight">${ic('swap')} ${inr2(inTotal)} came in (${from}${p.ins[0].date === p.out.date ? ', same day' : `, ${day(p.ins[0].date)}`}) and ${inr2(p.out.amt)} went to <b>${esc(p.out.desc)}</b>.
+    Was it someone else's money passing through? Then it's not your spending or income.
+    <div style="display:flex;gap:8px;margin-top:8px"><button class="btn" style="margin:0;flex:1" data-pass="yes" data-id="${esc(p.out.id)}">Yes, pass-through</button>
+    <button class="btn ghost" style="margin:0;flex:1" data-pass="no" data-id="${esc(p.out.id)}">No</button></div></div>`;
+};
 const incomeCard = (L, s) => { const g = incomeGuess(L, s); return g ? `<div class="insight">${ic('bulb')} Is <b>${esc(g.last.desc)}</b> your ${esc(lc(incomeName()))}? ${inr2(g.last.amt)} on ${day(g.last.date)}${g.months.size > 1 ? `, ${g.months.size} months so far` : ''}.
   <div style="display:flex;gap:8px;margin-top:8px"><button class="btn" style="margin:0;flex:1" data-income="yes" data-key="${esc(g.key)}" data-bank="${esc(g.last.acct.split('-')[0])}">Yes</button><button class="btn ghost" style="margin:0;flex:1" data-income="no" data-key="${esc(g.key)}">No</button></div></div>` : ''; };
 
@@ -258,7 +285,7 @@ async function enablePush() {
 // Every payment keeps its own category. "remember" also makes it the payee's default for payments not yet sorted.
 // Picking something different from a payee's default for one payment marks the payee mixed: its payments get asked about.
 // Friends, unnamed payees and one-off categories (Gifts, Other) never become a default.
-const canRemember = (t, cat) => !ONE_OFF.has(cat) && !taught(t, S.doc.learned)?.friend && !vague(t.desc, t.raw) && !!merchantKey(t.desc);
+const canRemember = (t, cat) => !ONE_OFF.has(cat) && !taught(t, S.doc.learned)?.friend && !vague(t.desc, t.raw) && !isCashIn(t) && !!merchantKey(t.desc);
 const rememberByDefault = t => S.sheet?.mode === 'sort' && !taught(t, S.doc.learned); // a payee seen for the first time
 function setCat(id, cat, remember = rememberByDefault(S.doc.txns[id])) {
   const t = S.doc.txns[id], key = merchantKey(t.desc), now = Date.now(), l = taught(t, S.doc.learned);
@@ -305,14 +332,16 @@ function searchResults(all) {
 }
 
 // ---- bottom sheet: sort queue, payment details, add a transaction ----
-const SPEND = ['Food', 'Groceries', 'Transport', 'Travel', 'Shopping', 'Bills', 'Entertainment', 'Education', 'Health', 'Rent', 'Gifts'];
+const SPEND = ['Food', 'Groceries', 'Transport', 'Travel', 'Shopping', 'Bills', 'Entertainment', 'Education', 'Health', 'Rent', 'Gifts', 'Cash'];
 const pickFor = t => {
   const dr = t.dir === 'dr';
-  if (t.friend) return dr ? ['Lending', ...SPEND, 'Other'] : ['Lending', 'Income:Other', ...SPEND]; // a credit in a spending category = their share back
-  if (t.vague) return dr ? [...SPEND, 'Lending', 'Transfer', 'Invest:MF', 'Invest:Stocks', 'Other'] : ['Income:Other', 'Lending', 'Transfer', ...SPEND];
-  return dr ? [...SPEND, 'Invest:MF', 'Invest:Stocks', 'Transfer', 'Other'] : ['Income:Other', 'Transfer', ...SPEND]; // shop credit in a category = refund
+  if (t.cashIn) return ['Cash', 'Pass-through', 'Lending', 'Income:Other']; // whose cash was it?
+  if (t.friend) return dr ? ['Lending', 'Pass-through', ...SPEND, 'Other'] : ['Lending', 'Pass-through', 'Income:Other', ...SPEND]; // a credit in a spending category = their share back
+  if (t.vague) return dr ? [...SPEND, 'Lending', 'Pass-through', 'Transfer', 'Invest:MF', 'Invest:Stocks', 'Other'] : ['Income:Other', 'Lending', 'Pass-through', 'Transfer', ...SPEND];
+  return dr ? [...SPEND, 'Invest:MF', 'Invest:Stocks', 'Transfer', 'Pass-through', 'Other'] : ['Income:Other', 'Transfer', 'Pass-through', ...SPEND]; // shop credit in a category = refund
 };
-const catLabel = (t, c) => (c === 'Lending' ? (t.dir === 'dr' ? 'Lent / paid back' : 'Repaid / borrowed') : c === 'Income:Other' ? (t.friend ? 'Gift / other' : 'Income') : nice(c));
+const catLabel = (t, c) => (t.cashIn ? { Cash: 'My own cash', 'Pass-through': "A friend's, passed on", Lending: 'Lent / repaid', 'Income:Other': 'Income / gift' }[c]
+  : c === 'Cash' && t.dir === 'dr' ? 'Cash withdrawal' : c === 'Lending' ? (t.dir === 'dr' ? 'Lent / paid back' : 'Repaid / borrowed') : c === 'Income:Other' ? (t.friend ? 'Gift / other' : 'Income') : nice(c));
 const openSort = (first = []) => {
   const ids = toSort(list()).map(t => t.id);
   if (!ids.length) return status('Nothing to sort');
@@ -341,12 +370,12 @@ function payBody(t, sh) {
     ${t.raw && t.raw !== t.desc ? `<p class="mute raw">${esc(t.raw)}</p>` : ''}`;
   const who = cur => `<div class="catgrid">${[['friend', 'users', 'A friend', 1], ['shop', 'bag', 'Shop / service', 3], ['me', 'swap', 'Me (my account)', 0]]
     .map(([k, i, l, c]) => `<button data-who="${k}" style="--c:var(--c${c})"${cur === k ? ' aria-pressed="true"' : ''}>${ic(i)}${l}</button>`).join('')}</div>`;
-  if (!detail && !t.friend && !t.vague && sh.whatFor !== t.id)
+  if (!detail && !t.friend && !t.vague && !t.cashIn && sh.whatFor !== t.id)
     return head + `<p class="q">Who is ${esc(t.desc)}?</p>${who()}<p class="mute hint">Asked once per payee. For friends, I'll then ask what each payment was for.</p>${skip}`;
-  const q = t.vague ? "The bank didn't say who this was. What was it?" : t.friend ? `What was this ${to} ${esc(t.desc)} for?` : dr ? `What do you buy at ${esc(t.desc)}?` : `What was this from ${esc(t.desc)}?`;
-  const l = taught(t, S.doc.learned), canSave = !t.vague && !t.friend && !!merchantKey(t.desc);
+  const q = t.cashIn ? 'Cash paid into your account. Whose cash was it?' : t.vague ? "The bank didn't say who this was. What was it?" : t.friend ? `What was this ${to} ${esc(t.desc)} for?` : dr ? `What do you buy at ${esc(t.desc)}?` : `What was this from ${esc(t.desc)}?`;
+  const l = taught(t, S.doc.learned), canSave = !t.vague && !t.friend && !t.cashIn && !!merchantKey(t.desc);
   if (canSave) sh.remember ??= rememberByDefault(t);
-  const hint = t.vague ? 'Just this payment.' : t.friend ? (dr ? 'Just this payment. Lent = they owe you; it is not your spending.' : 'Just this payment. A spending category = their share back, and lowers that spending.')
+  const hint = t.cashIn ? 'My own cash = unspent cash going back, so it lowers your cash spending. Just this deposit.' : t.vague ? 'Just this payment.' : t.friend ? (dr ? 'Just this payment. Lent = they owe you; it is not your spending.' : 'Just this payment. A spending category = their share back, and lowers that spending.')
     : t.ask && l?.mixed ? `${esc(t.desc)} is used for different things, so I ask each time. My guess: ${nice(t.c)}.`
     : t.ask ? `Money from ${esc(t.desc)}: a refund (pick the category) or income?`
     : `<label class="toggle"><input type="checkbox" data-remember${sh.remember ? ' checked' : ''}> Remember for every payment ${to} <b>${esc(t.desc)}</b></label>`;
@@ -402,6 +431,7 @@ const views = {
         <div><div class="lab">Left to spend today</div><div class="big">${inr(r.leftToday)}</div><div class="lab">spent ${inr(r.spentToday)} of ${inr(r.allowance)}</div></div></div>
       <div class="chips"><span class="chip">${health}</span>${st ? `<span class="chip">${ic('flame')} ${st}-day streak</span>` : ''}<span class="chip">${ic('cal')} ${r.daysLeft - 1} days after today</span>${toSort(L).length ? `<a href="#" class="chip" data-act="sort" style="color:#fff;text-decoration:none">${ic('tag')} ${toSort(L).length} to sort</a>` : ''}</div></section>
     ${sipAlert(L, s, today)}
+    ${passCard(L)}
     ${incomeCard(L, s)}
     ${!s.selfMatch && L.length ? `<form class="insight" data-form="settings">${ic('users')} <b>Self-transfers:</b> what's your first name as banks print it?
       <div style="display:flex;gap:8px;margin-top:8px"><input name="selfMatch" placeholder="e.g. john" autocapitalize="off" autocorrect="off" required><button class="btn" style="margin:0">Save</button></div></form>` : ''}
@@ -441,6 +471,7 @@ const views = {
         <button data-act="mnext" aria-label="Next month"${S.month >= localDate().slice(0, 7) ? ' disabled' : ''}>${ic('chev-r')}</button></div>
       <div class="stats"><div><div class="mute">Spent</div><div class="big" style="font-size:26px">${inr(sumSpend(m))}</div></div>
       <div><div class="mute">Received</div><div class="big pos" style="font-size:26px">${inr(sumAmt(m.filter(t => t.dir === 'cr' && t.c.startsWith('Income:'))))}</div></div></div></section>
+    ${passCard(all)}
     ${sort.length ? `<a href="#" class="banner" data-act="sort">${ic('tag')}<span><b>${sort.length} payment${sort.length > 1 ? 's' : ''} to sort</b><br><span class="mute">One tap each · friends get asked per payment</span></span>${ic('chev-r')}</a>` : ''}
     <div class="filters" role="toolbar" aria-label="Filter">${Object.entries(F).map(([k, [l]]) => `<button data-filter="${k}" aria-pressed="${S.filter === k}">${l}${k === 'sort' && sort.length ? ` · ${sort.length}` : ''}</button>`).join('')}</div>
     ${fr.length && (S.filter === 'all' || S.filter === 'lending') ? `<section class="card"><h2>Lending <b class="n ${net < 0 ? 'neg' : 'pos'}">net ${inr(net)}</b></h2>
@@ -575,7 +606,7 @@ document.addEventListener('click', async e => {
   if (who) return setWho(sheetId(), who.dataset.who);
   const add = e.target.closest('[data-add]');
   if (add) { S.sheet.form = add.dataset.add || null; return renderSheet(); }
-  const el = e.target.closest('[data-tab],[data-act],[data-del],[data-delh],[data-dun],[data-open],[data-filter],[data-forget],[data-day],[data-income]');
+  const el = e.target.closest('[data-tab],[data-act],[data-del],[data-delh],[data-dun],[data-open],[data-filter],[data-forget],[data-day],[data-income],[data-pass]');
   if (e.target.closest('.sheet') && !el?.closest('.sheet')) return; // inside the sheet: only its own buttons act, never the backdrop's close
   if (!el) return;
   e.preventDefault();
@@ -585,6 +616,11 @@ document.addEventListener('click', async e => {
   else if (d.open) openDetail(d.open);
   else if (d.day) { S.selDay = d.day; render(); }
   else if (d.income === 'yes') saveSettings({ stipendMatch: d.key, ...(d.bank && d.bank !== 'cash' ? { stipendBank: d.bank } : {}) });
+  else if (d.pass === 'yes') {
+    const p = passThroughs(list(), S.doc.settings.notPass || []).find(x => x.out.id === d.id);
+    if (p) { change(doc => [p.out, ...p.ins].forEach(t => Object.assign(doc.txns[t.id], { cat: 'Pass-through', updatedAt: now }))); status(`Pass-through: ${inr2(p.out.amt)} is no longer spending`); }
+  }
+  else if (d.pass === 'no') saveSettings({ notPass: [...(S.doc.settings.notPass || []), d.id] });
   else if (d.income === 'no') saveSettings({ notIncome: [...(S.doc.settings.notIncome || []), d.key] });
   else if (d.act === 'obback') { S.ob = Math.max(0, (S.ob ?? 0) - 1); render(); }
   else if (d.act === 'obskip') { saveSettings({ onboarded: true }); S.ob = 0; render(); }
@@ -741,6 +777,7 @@ async function boot() {
       S.doc = await C.decrypt(S.encKey, local.blob);
       S.doc.settings = withDefaults(S.doc.settings);
       Object.assign(S, { ver: local.ver, dirty: local.dirty });
+      if (recheckUnparsed()) saveLocal();
       render();
       return sync();
     }
@@ -819,4 +856,4 @@ setInterval(() => { checkDay(); if (document.visibilityState === 'visible') sync
 boot().catch(e => status(e.message));
 
 // For test/ui.test.mjs: drives the real handlers without a browser.
-export const __test = { S, views, list, renderSheet, renderAll: () => render(), reset: () => (view = null) };
+export const __test = { S, views, list, renderSheet, recheckUnparsed, renderAll: () => render(), reset: () => (view = null) };
