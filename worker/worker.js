@@ -1,0 +1,175 @@
+// API for the PWA. Stores only ciphertext, token hashes and salted payee hashes; static files in web/ are served by Workers Assets.
+import { seal, sha256, knownHash, b64 } from '../web/crypto.js';
+import { parseSms, isNoise, buildRules, categorise, merchantKey } from '../web/parse.js';
+import { DEFAULTS } from '../web/budget.js';
+
+const json = (data, status = 200) => Response.json(data, { status });
+const bad = (status, error) => json({ error }, status);
+const kvGet = async (db, k) => JSON.parse((await db.prepare('SELECT v FROM kv WHERE k = ?').bind(k).first())?.v ?? 'null');
+const kvSet = (db, k, v) => db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').bind(k, JSON.stringify(v)).run();
+const b64u = buf => b64(buf).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const istToday = () => new Date(Date.now() + 5.5 * 36e5).toISOString().slice(0, 10);
+const ECDSA = { name: 'ECDSA', namedCurve: 'P-256' };
+const DEFAULT_RULES = buildRules(DEFAULTS);
+
+// Notification text lives here, never amounts or names. The service worker fetches it after a (payload-less) push.
+const NOTICES = {
+  classify: n => ({ title: 'New payment to sort', body: n > 1 ? `${n} payments need a category. Tap to choose.` : 'A payment needs a category. Tap to choose one.', tab: 'txns', tag: 'classify' }),
+  unread: () => ({ title: "Couldn't read a bank message", body: 'Tap to see it in Settings → Unrecognised messages.', tab: 'settings', tag: 'unread' }),
+  sip: () => ({ title: 'Top up for your SIP', body: 'Your SIP is debited tomorrow and that account looks short. Tap to see how much to move.', tab: 'today', tag: 'sip' }),
+  test: () => ({ title: 'Notifications are on', body: "You'll hear from me when a payment needs a category or your SIP account is short.", tab: 'today', tag: 'test' }),
+};
+
+async function lazy(db, k, make) {
+  if (!(await kvGet(db, k))) await db.prepare('INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)').bind(k, JSON.stringify(await make())).run();
+  return kvGet(db, k);
+}
+const vapid = db => lazy(db, 'vapid', async () => {
+  const k = await crypto.subtle.generateKey(ECDSA, true, ['sign', 'verify']);
+  return { priv: await crypto.subtle.exportKey('jwk', k.privateKey), pub: b64u(await crypto.subtle.exportKey('raw', k.publicKey)) };
+});
+const salt = db => lazy(db, 'salt', () => b64(crypto.getRandomValues(new Uint8Array(16))));
+
+// Web Push with VAPID (RFC 8292), no payload: nothing for Apple/Google's push relay to read.
+async function notify(env, kind) {
+  const db = env.DB, prev = await kvGet(db, 'notice');
+  await kvSet(db, 'notice', { kind, n: kind === 'classify' && prev?.kind === 'classify' ? prev.n + 1 : 1 });
+  const { priv, pub } = await vapid(db), sub = (await kvGet(db, 'origin')) || 'https://localhost';
+  const key = await crypto.subtle.importKey('jwk', priv, ECDSA, false, ['sign']);
+  const enc = o => b64u(new TextEncoder().encode(JSON.stringify(o)));
+  const sent = [];
+  for (const { endpoint } of (await db.prepare('SELECT endpoint FROM push').all()).results) {
+    const unsigned = `${enc({ typ: 'JWT', alg: 'ES256' })}.${enc({ aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub })}`;
+    const sig = b64u(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(unsigned)));
+    const r = await fetch(endpoint, { method: 'POST', body: '', headers: { TTL: '86400', Urgency: 'high', Authorization: `vapid t=${unsigned}.${sig}, k=${pub}` } }).catch(() => null);
+    if (r && (r.status === 404 || r.status === 410)) await db.prepare('DELETE FROM push WHERE endpoint = ?').bind(endpoint).run(); // device unsubscribed
+    sent.push(r?.status ?? 'error');
+  }
+  return sent;
+}
+
+// Runs on each incoming SMS, while the plaintext is in memory anyway: ping only for payments it can't place.
+async function classifyCheck(env, msg) {
+  if (isNoise(msg.text)) return;
+  const t = parseSms(msg.text, msg.from);
+  if (!t) return notify(env, 'unread');
+  const h = await knownHash(await salt(env.DB), merchantKey(t.desc));
+  if (((await kvGet(env.DB, 'ask')) || []).includes(h)) return notify(env, 'classify'); // a friend: each payment, in or out, needs its purpose
+  if (t.dir !== 'dr' || categorise(t, DEFAULT_RULES) !== 'Other') return;
+  if (new Set((await kvGet(env.DB, 'known')) || []).has(h)) return;
+  await notify(env, 'classify');
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    const url = new URL(req.url), p = url.pathname, m = req.method, db = env.DB;
+    if (!p.startsWith('/api/')) return bad(404, 'not found');
+    const row = await db.prepare('SELECT * FROM vault WHERE id = 1').first();
+    const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
+    const hash = token ? await sha256(token) : null;
+
+    if (p === '/api/salt') return row ? json({ salt: row.salt }) : json({ error: 'not initialised', setup: !!env.SETUP_CODE }, 404);
+
+    // One-time setup. Whoever calls this first owns the instance: run it right after deploy.
+    if (p === '/api/init' && m === 'POST') {
+      if (row) return bad(409, 'already initialised');
+      const b = await req.json();
+      // npm run setup sets a one-time SETUP_CODE, so only the person who deployed can create the vault
+      if (env.SETUP_CODE && b.setupCode !== env.SETUP_CODE) return bad(403, 'wrong setup code');
+      await db.prepare('INSERT INTO vault (id, ver, blob, salt, auth_hash, inbox_hash, pubkey) VALUES (1, 1, ?, ?, ?, ?, ?)')
+        .bind(b.blob, b.salt, b.authHash, b.inboxHash, JSON.stringify(b.pubkey)).run();
+      return json({ ver: 1 });
+    }
+
+    // iPhone Shortcut posts each bank SMS here with the write-only inbox token. Sealed before storing.
+    if (p === '/api/inbox' && m === 'POST') {
+      const body = await req.text();
+      let msg;
+      try { msg = JSON.parse(body); } catch { msg = { text: body }; }
+      // Shape of the last Shortcut request, for debugging the automation (never the content).
+      const shape = { at: Date.now(), token: !token ? 'missing' : row && hash === row.inbox_hash ? 'ok' : 'wrong', type: req.headers.get('content-type'),
+        fields: msg && typeof msg === 'object' ? Object.entries(msg).slice(0, 10).map(([k, v]) => [k, Array.isArray(v) ? 'array' : typeof v, typeof v === 'string' ? v.length : v && typeof v === 'object' ? Object.keys(v).slice(0, 8) : null]) : typeof msg,
+        bodyLen: body.length };
+      ctx?.waitUntil(kvSet(db, 'lastInbox', shape));
+      if (!row || hash !== row.inbox_hash) return bad(401, 'unauthorised');
+      if (body.length > 4000) return bad(413, 'too long');
+      // Shortcuts makes it easy to leave the JSON key blank or named differently: take any text we were given.
+      const vals = msg && typeof msg === 'object' ? Object.entries(msg) : [];
+      const pick = re => vals.find(([k, v]) => re.test(k) && typeof v === 'string')?.[1];
+      // …or nested one level down (a whole Message object instead of its Content): first longish string with a digit.
+      const deep = v => (typeof v === 'string' ? (v.length > 15 && /\d/.test(v) ? v : null) : v && typeof v === 'object' ? Object.values(v).map(deep).find(Boolean) : null);
+      const text = (msg?.text ?? pick(/^(text|content|body|message|sms)?$/i)) || deep(msg) || '';
+      msg = { text: String(text ?? ''), from: String(msg?.from ?? pick(/^(from|sender)$/i) ?? ''), at: Date.now() };
+      if (!msg.text.trim()) return json({ ok: true, ignored: 'empty message' }); // e.g. the automation run by hand from Shortcuts
+      await db.prepare('INSERT INTO inbox (sealed, created) VALUES (?, ?)').bind(await seal(JSON.parse(row.pubkey), msg), Date.now()).run();
+      ctx?.waitUntil(classifyCheck(env, msg).catch(e => console.log('classify ping failed', e.message)));
+      return json({ ok: true });
+    }
+
+    if (!row || hash !== row.auth_hash) return bad(401, 'unauthorised');
+
+    if (p === '/api/vault' && m === 'GET') return json({ ver: row.ver, blob: row.blob });
+    if (p === '/api/vault' && m === 'PUT') {
+      const b = await req.json();
+      const r = await db.prepare('UPDATE vault SET blob = ?, ver = ver + 1 WHERE id = 1 AND ver = ?').bind(b.blob, b.ver).run();
+      return r.meta.changes ? json({ ver: b.ver + 1 }) : bad(409, 'stale version');
+    }
+    if (p === '/api/inbox' && m === 'GET') {
+      const n = await kvGet(db, 'notice');
+      if (n?.kind === 'classify' && n.n) await kvSet(db, 'notice', { ...n, n: 0 }); // you're looking now: restart the count
+      return json((await db.prepare('SELECT id, sealed FROM inbox ORDER BY id').all()).results);
+    }
+    if (p === '/api/inbox' && m === 'DELETE') {
+      await db.prepare('DELETE FROM inbox WHERE id <= ?').bind(+url.searchParams.get('upto') || 0).run();
+      return json({ ok: true });
+    }
+
+    // Notifications
+    if (p === '/api/config') return json({ vapid: (await vapid(db)).pub, salt: await salt(db) });
+    if (p === '/api/push' && m === 'POST') {
+      const sub = await req.json();
+      if (!/^https:\/\//.test(sub?.endpoint || '') && url.hostname !== 'localhost') return bad(400, 'bad subscription'); // http only for local dev
+      await db.prepare('INSERT OR REPLACE INTO push (endpoint, sub) VALUES (?, ?)').bind(sub.endpoint, JSON.stringify(sub)).run();
+      await kvSet(db, 'origin', url.origin); // VAPID "sub" claim
+      return json({ ok: true });
+    }
+    if (p === '/api/push/test' && m === 'POST') return json({ sent: await notify(env, 'test') });
+    if (p === '/api/debug/inbox') return json(await kvGet(db, 'lastInbox'));
+    if (p === '/api/notice') { const n = (await kvGet(db, 'notice')) || { kind: 'test', n: 1 }; return json(NOTICES[n.kind](n.n)); }
+    if (p === '/api/known' && m === 'PUT') {
+      const b = await req.json();
+      await kvSet(db, 'known', (b.hashes || []).slice(0, 20000));
+      await kvSet(db, 'ask', (b.ask || []).slice(0, 2000));
+      return json({ ok: true });
+    }
+    if (p === '/api/remind' && m === 'PUT') { const b = await req.json(); await kvSet(db, 'remind', { day: +b.day, date: String(b.date), need: !!b.need, checkedAt: Date.now() }); return json({ ok: true }); }
+
+    // Price proxy (adds CORS + 15 min edge cache). Stocks: Yahoo symbol e.g. RELIANCE.NS. MF: AMFI scheme code via mfapi.in.
+    if (p === '/api/quote') {
+      const s = url.searchParams.get('s'), mf = url.searchParams.get('mf');
+      const opt = { cf: { cacheTtl: 900, cacheEverything: true }, headers: { 'user-agent': 'Mozilla/5.0' } };
+      try {
+        if (s && /^[\w.&^-]{1,20}$/.test(s)) {
+          const d = await (await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(s)}?range=1d&interval=1d`, opt)).json();
+          const meta = d?.chart?.result?.[0]?.meta;
+          if (meta?.regularMarketPrice) return json({ price: meta.regularMarketPrice, prev: meta.chartPreviousClose });
+        }
+        if (mf && /^\d{1,8}$/.test(mf)) {
+          const d = await (await fetch(`https://api.mfapi.in/mf/${mf}/latest`, opt)).json();
+          if (d?.data?.[0]) return json({ price: +d.data[0].nav, date: d.data[0].date, name: d.meta?.scheme_name });
+        }
+      } catch {}
+      return bad(502, 'no price');
+    }
+    return bad(404, 'not found');
+  },
+
+  // Daily 09:00 IST. On the day before the SIP, push unless your device confirmed (within 2 days) that ICICI has enough.
+  // The device can only confirm when the app was opened, so silence is never assumed to mean "fine".
+  async scheduled(_, env) {
+    const r = await kvGet(env.DB, 'remind'), today = istToday();
+    if (!r || +today.slice(8) !== r.day) return;
+    const confirmedOk = r.date === today && !r.need && Date.now() - r.checkedAt < 2 * 864e5;
+    if (!confirmedOk) await notify(env, 'sip');
+  },
+};

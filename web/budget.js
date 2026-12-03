@@ -1,0 +1,173 @@
+// Budget math, transfer detection and vault merge. Pure functions, tested in test/parse.test.mjs.
+import { buildRules, categorise, localDate, merchantKey, isFriend, vague, taught } from './parse.js';
+
+// Neutral starting point for a new vault; onboarding (and Settings) fill in each person's own setup.
+// Internal names keep "stipend" (main income) and "contract" (side income); what you call them is incomeName / sideIncomeName.
+export const DEFAULTS = {
+  onboarded: false,
+  incomeName: 'Salary', // what you call your main income: Salary, Stipend, Pension…
+  sideIncomeName: 'Freelance', // and side income: Freelance, Contract work…
+  spendPct: 30, // % of the main income you may spend, in the month after it arrives
+  graceDays: 5, // main income credited on the 1st-5th (a late payment) still funds that same month
+  stipendBank: '', // non-UPI credits into this bank = main income (only while no sender is named)
+  contractBank: '', // non-UPI credits into this bank = side income
+  contractSpendPct: 0, // % of side income you may spend (rest goes to the pool)
+  mfFixed: 0, // first ₹ of the pool to mutual funds each month
+  stocksPct: 50, // % of the remaining pool to stocks/ETFs, rest to emergency fund
+  selfMatch: '', // your name as banks print it (e.g. "john"), so self transfers never count as spending
+  stipendMatch: '',
+  contractMatch: '',
+  rules: '', // your own extra rules (pattern => Category per line); the built-in Indian merchant list (parse.js) always applies after them,
+  sipDay: 0, // SIP debit day of the month (0 = no SIP reminder)
+  sipAmount: 0,
+  sipBank: '', // the SIP is debited from here
+  sipBuffer: 500, // keep this much extra for day-to-day UPI from the same account
+  updatedAt: 0,
+};
+
+// Picking one of these marks only that payment; it never teaches the payee (a gift from a shop you normally eat at).
+export const ONE_OFF = new Set(['Gifts', 'Other']);
+
+export const CATS = ['Food', 'Groceries', 'Transport', 'Travel', 'Shopping', 'Bills', 'Entertainment', 'Education', 'Health', 'Rent', 'Gifts', 'Other', 'Transfer', 'Lending',
+  'Invest:MF', 'Invest:Stocks', 'Invest:Emergency', 'Income:Stipend', 'Income:Contract', 'Income:Other'];
+
+// Debit + credit of the same amount between two different own accounts within a day = internal transfer.
+// ponytail: O(n²) per call, fine for a few thousand txns; index by amount if it ever feels slow.
+export function transferIds(list) {
+  const ids = new Set(), day = 864e5;
+  for (const d of list) {
+    if (d.dir !== 'dr') continue;
+    const c = list.find(c => c.dir === 'cr' && !ids.has(c.id) && c.amt === d.amt && c.acct !== d.acct && Math.abs(Date.parse(c.date) - Date.parse(d.date)) <= day);
+    if (c) ids.add(d.id).add(c.id);
+  }
+  return ids;
+}
+
+// Adds effective category `c`: manual > transfer pairing (only for unmatched txns) > rules.
+// A payee's category is only a default. Ask about this payment anyway when the payee has been "mixed" (you gave one of its
+// payments a different category), or when money comes FROM a payee you normally pay (a refund? their payment to you?).
+function askAgain(t, learned) {
+  const l = taught(t, learned);
+  if (!l || l.friend) return false;
+  return !!l.mixed || (t.dir === 'cr' && !/^(Income:|Invest:)|^(Transfer|Lending)$/.test(l.cat));
+}
+
+export function enrich(txns, s, learned = {}) {
+  const rules = buildRules(s);
+  const out = Object.values(txns).filter(t => !t.deleted)
+    .map(t => ({ ...t, c: (t.cat === 'Friends' ? 'Lending' : t.cat) || categorise(t, rules, learned), friend: isFriend(t, learned), vague: vague(t.desc, t.raw), ask: !t.cat && askAgain(t, learned) }));
+  // Transfer candidates: anything not explained by you (manual/learned) or a merchant/sender rule. The "credit into stipend bank"
+  // guess is weaker than a matching debit from your other account, so it doesn't block pairing.
+  const weak = buildRules({ ...s, stipendBank: '', contractBank: '' }), loose = new Set(['Other', 'Income:Other']);
+  const tr = transferIds(out.filter(t => !t.cat && !t.friend && !t.acct.startsWith('cash') && loose.has(categorise(t, weak, learned))));
+  // The SMS names the other account and it is one of yours (ICICI shows 3 digits, SC 4, so compare by suffix).
+  // ponytail: a 3-digit suffix could collide with a stranger's account; manual category wins if it ever does.
+  const own = [...new Set(out.map(t => t.acct.split('-')[1]).filter(d => /^\d{3,}$/.test(d)))];
+  const mine = cp => cp && own.some(o => cp.endsWith(o) || o.endsWith(cp));
+  for (const t of out) if (tr.has(t.id) || (!t.cat && mine(t.cp))) t.c = 'Transfer';
+  return out.sort((a, b) => b.date.localeCompare(a.date) || (b.at || 0) - (a.at || 0));
+}
+
+const sumAll = a => a.reduce((x, t) => x + t.amt, 0);
+export const fundsMonth = (date, grace = 5) => (+date.slice(8) <= grace ? date.slice(0, 7) : addDays(date.slice(0, 8) + '28', 7).slice(0, 7));
+
+// Settings as stored, completed with defaults. Vaults made before onboarding existed were set up for a stipend.
+export const withDefaults = (s = {}) => ({ ...DEFAULTS, ...(s.stipendBank && !('incomeName' in s) ? { incomeName: 'Stipend', sideIncomeName: 'Contract', onboarded: true } : {}), ...s });
+
+// Spending = debits in spending categories. A credit in one (a refund, a friend paying back their share of dinner) reduces it.
+// Lending (money lent / borrowed / repaid between you and a friend), transfers, investing and income are not spending.
+const notSpend = c => c === 'Transfer' || c === 'Lending' || /^(Invest|Income):/.test(c);
+export const spendOf = t => (notSpend(t.c) ? 0 : t.dir === 'dr' ? t.amt : -t.amt);
+export const isSpend = t => spendOf(t) !== 0;
+export const sumSpend = a => a.reduce((x, t) => x + spendOf(t), 0);
+
+// Running balance per friend (+ = they owe you). A name a bank cut short (ICICI: 10 chars) joins the full one.
+export function friends(list) {
+  const groups = [];
+  for (const t of list) {
+    if (t.c !== 'Lending') continue;
+    const k = merchantKey(t.desc);
+    let g = groups.find(g => g.k === k || (Math.min(g.k.length, k.length) >= 6 && (g.k.startsWith(k) || k.startsWith(g.k))));
+    if (!g) groups.push((g = { k, name: t.desc, net: 0, n: 0 }));
+    if (t.desc.length > g.name.length) g.name = t.desc;
+    g.net += t.dir === 'dr' ? t.amt : -t.amt;
+    g.n++;
+  }
+  return groups.filter(g => Math.abs(g.net) >= 1).sort((x, y) => Math.abs(y.net) - Math.abs(x.net));
+}
+
+export function summary(list, s, today) {
+  const m = list.filter(t => t.date.startsWith(today.slice(0, 7)));
+  const sum = f => m.filter(f).reduce((a, t) => a + t.amt, 0);
+  // Paid in arrears: a stipend received in month M funds spending in month M+1.
+  const month = today.slice(0, 7), funds = list.filter(t => t.dir === 'cr' && t.c === 'Income:Stipend' && fundsMonth(t.date, s.graceDays) === month);
+  const stipend = sumAll(funds);
+  const contract = sum(t => t.dir === 'cr' && t.c === 'Income:Contract');
+  const budget = (stipend * s.spendPct + contract * s.contractSpendPct) / 100;
+  const pool = stipend + contract - budget;
+  const spentBefore = sumSpend(m.filter(t => t.date < today)), spentToday = sumSpend(m.filter(t => t.date === today));
+  const [y, mo, d] = today.split('-').map(Number);
+  const daysLeft = new Date(y, mo, 0).getDate() - d + 1;
+  const allowance = Math.max(0, (budget - spentBefore) / daysLeft);
+  const mf = Math.min(s.mfFixed, pool), stocks = ((pool - mf) * s.stocksPct) / 100;
+  const targets = { 'Invest:MF': mf, 'Invest:Stocks': stocks, 'Invest:Emergency': pool - mf - stocks };
+  // invested this month = money put in minus money taken back out (a broker payout counts against the target)
+  const actual = Object.fromEntries(Object.keys(targets).map(k => [k, sum(t => t.dir === 'dr' && t.c === k) - sum(t => t.dir === 'cr' && t.c === k)]));
+  return { stipend, stipendFrom: funds.map(t => t.date), contract, budget, pool, spentBefore, spentToday, allowance,
+    leftToday: allowance - spentToday, monthLeft: budget - spentBefore - spentToday, daysLeft, targets, actual };
+}
+
+export const addDays = (iso, k) => { const [y, m, d] = iso.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d + k)).toISOString().slice(0, 10); };
+
+// Consecutive days this month (before today, since the first transaction) spent within that day's allowance.
+export function streak(list, s, today) {
+  const first = list.at(-1)?.date ?? today;
+  let n = 0;
+  for (let d = addDays(today, -1); d.startsWith(today.slice(0, 7)) && d >= first; d = addDays(d, -1)) {
+    const r = summary(list, s, d);
+    if (r.spentToday > r.allowance) break;
+    n++;
+  }
+  return n;
+}
+
+// Order key: transaction date first, then when it reached us (statement rows of one day share a timestamp).
+const ord = (date, at) => `${date}|${String(at || 0).padStart(15, '0')}`;
+
+// Estimated balance per bank account: latest known balance (SMS "Avl Bal", statement row, or one you set), then every
+// transaction after it. ICICI debit SMS carry no balance, so this is what keeps the numbers current.
+// ponytail: a statement row's balance is lost if that row was already captured by SMS; re-set the balance if it drifts.
+export function balances(list, anchors = {}) {
+  const out = {};
+  for (const a of new Set([...list.map(t => t.acct), ...Object.keys(anchors)])) {
+    if (a.startsWith('cash')) continue;
+    const ts = list.filter(t => t.acct === a);
+    const set = anchors[a] && !anchors[a].deleted ? anchors[a] : null;
+    let anchor = set ? { bal: set.bal, k: ord(localDate(set.at), set.at) } : null;
+    for (const t of ts) if (t.bal != null && (!anchor || ord(t.date, t.at) >= anchor.k)) anchor = { bal: t.bal, k: ord(t.date, t.at), id: t.id };
+    if (!anchor) { out[a] = null; continue; } // account seen, balance unknown
+    out[a] = ts.filter(t => t.id !== anchor.id && ord(t.date, t.at) >= anchor.k).reduce((b, t) => b + (t.dir === 'cr' ? t.amt : -t.amt), anchor.bal);
+  }
+  return out;
+}
+
+// Will the SIP bank cover the next SIP? due = next SIP date, remind = the day before.
+export function sipCheck(list, s, today, anchors) {
+  if (!s.sipAmount || !s.sipDay || !s.sipBank) return null;
+  const dueIn = m => { const [y, mo] = m.split('-').map(Number); return `${m}-${String(Math.min(s.sipDay, new Date(y, mo, 0).getDate())).padStart(2, '0')}`; };
+  let due = dueIn(today.slice(0, 7));
+  if (today > due) due = dueIn(addDays(today.slice(0, 8) + '28', 7).slice(0, 7));
+  const inBank = a => String(a).startsWith(s.sipBank + '-');
+  const paid = list.some(t => t.dir === 'dr' && t.c === 'Invest:MF' && inBank(t.acct) && t.date >= addDays(due, -3) && t.date <= due);
+  const bals = Object.entries(balances(list, anchors)).filter(([a]) => inBank(a)).map(([, b]) => b);
+  const bal = bals.length && bals.every(b => b != null) ? bals.reduce((a, b) => a + b, 0) : null;
+  const short = paid || bal == null ? 0 : Math.max(0, s.sipAmount + (s.sipBuffer || 0) - bal);
+  return { due, remind: addDays(due, -1), paid, bal, short, need: !paid && (bal == null || short > 0) };
+}
+
+// Per-record last-write-wins. Deletes are tombstones (deleted: true) so they sync too.
+export function merge(a, b) {
+  const lww = (x, y) => (!x || (y && (y.updatedAt || 0) > (x.updatedAt || 0)) ? y : x);
+  const map = k => { const o = { ...a[k] }; for (const [id, v] of Object.entries(b[k] || {})) o[id] = lww(o[id], v); return o; };
+  return { ...a, txns: map('txns'), holdings: map('holdings'), unparsed: map('unparsed'), learned: map('learned'), anchors: map('anchors'), settings: lww(a.settings, b.settings) };
+}

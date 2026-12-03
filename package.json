@@ -1,0 +1,17 @@
+{
+  "name": "finance-manager",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/",
+    "setup": "node scripts/setup.mjs",
+    "deploy": "wrangler deploy -c wrangler.local.toml",
+    "dev": "wrangler d1 execute finance --local --file worker/schema.sql -y && wrangler dev",
+    "sc-pdf": "node tools/sc-pdf-to-csv.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.170.0"
+  },
+  "description": "Private, self-hosted personal finance app for Indian bank accounts: encrypted on your device, synced through your own Cloudflare account.",
+  "license": "MIT"
+}

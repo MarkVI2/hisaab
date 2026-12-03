@@ -1,0 +1,337 @@
+// User-flow tests: loads the real web/app.js against a tiny fake page and drives it through its own click / submit handlers.
+// Each test = one thing a person does in the app. Fake data only.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+// ---- fake page -------------------------------------------------------------------------------------------------
+const el = () => ({ innerHTML: '', textContent: '', hidden: true, style: { setProperty() {}, cssText: '' }, dataset: {}, firstChild: { style: {}, blur() {} },
+  querySelectorAll: () => [], click() {}, classList: { add() {}, remove() {} } });
+const nodes = {}, on = {}, idb = new Map();
+globalThis.document = {
+  querySelector: s => (nodes[s] ??= el()), querySelectorAll: () => [], documentElement: el(), visibilityState: 'hidden', activeElement: null,
+  addEventListener: (type, fn) => (on[type] = fn), createElement: () => el(),
+};
+Object.assign(globalThis, {
+  addEventListener() {}, setInterval() {}, requestAnimationFrame() {}, scrollTo() {}, scrollY: 0,
+  location: { origin: 'https://finance.test', hash: '', reload() {} },
+  fetch: async () => ({ ok: false, status: 503, json: async () => ({}), text: async () => '' }),
+  indexedDB: { open() { const req = {}; queueMicrotask(() => { req.result = { createObjectStore() {}, transaction() {
+    const tx = {}, os = { get: k => ({ result: idb.get(k) }), put: (v, k) => (idb.set(k, v), {}), clear: () => (idb.clear(), {}) };
+    tx.objectStore = () => os; queueMicrotask(() => tx.oncomplete?.()); return tx; } }; req.onsuccess?.(); }); return req; } },
+  FormData: class { constructor(f) { this.e = Object.entries(f.values); } [Symbol.iterator]() { return this.e[Symbol.iterator](); } },
+});
+Object.defineProperty(globalThis, 'navigator', { value: { onLine: false, clipboard: { writeText: async t => (clip = t) } }, configurable: true });
+let clip = '';
+
+const { __test: app } = await import('../web/app.js');
+const { PROFILE: DEFAULTS } = await import('./profile.mjs');
+const { DEFAULTS: NEW_USER } = await import('../web/budget.js');
+const C = await import('../web/crypto.js');
+const { S, views, list } = app;
+
+// a tap on an element carrying data-* attributes; `inSheet` marks it as inside the bottom sheet
+const camel = a => a.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+const tap = async (data, inSheet = false) => {
+  const node = { dataset: data, closest(sel) {
+    if (sel === '.sheet') return inSheet ? {} : null;
+    const hit = [...sel.matchAll(/\[data-([\w-]+)\]/g)].some(([, a]) => camel(a) in data);
+    return hit ? node : null;
+  } };
+  await on.click({ target: node, preventDefault() {} });
+};
+const submit = async (form, values) => on.submit({ preventDefault() {}, target: { dataset: { form }, values, querySelector: () => null, reset() {} } });
+const sheet = () => nodes['#sheet'].innerHTML;
+const text = h => h.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+const has = (h, attr) => h.includes(attr);
+const settle = () => new Promise(r => setTimeout(r, 20));
+
+const tx = (id, date, amt, dir, desc, extra = {}) => [id, { id, date, amt, dir, acct: 'ICICI-321', desc, raw: '', src: 'sms', at: Date.parse(date), updatedAt: 1, ...extra }];
+async function fresh(txns = [], settings = {}) {
+  S.encKey = (await C.deriveKeys('test passphrase long', C.randB64(16))).encKey;
+  S.doc = { settings: { ...DEFAULTS, ...settings }, holdings: {}, unparsed: {}, inbox: { token: 'tok' }, anchors: {}, learned: {}, txns: Object.fromEntries(txns) };
+  S.sheet = null; S.filter = 'all'; S.tab = 'txns'; app.reset();
+  S.month = new Date().toISOString().slice(0, 7);
+}
+const today = new Date().toISOString().slice(0, 10);
+
+// ---- Activity ------------------------------------------------------------------------------------------------------
+test('add cash: + → Cash → form → Add; the sheet closes and the payment is listed', async () => {
+  await fresh();
+  await tap({ act: 'add' });
+  assert.ok(has(sheet(), 'data-add="cash"') && has(sheet(), 'data-add="sms"') && has(sheet(), 'data-add="import"'), 'three ways to add');
+  await tap({ add: 'cash' }, true);
+  assert.ok(has(sheet(), 'data-form="add"'));
+  await tap({ add: '' }, true);
+  assert.ok(has(sheet(), 'data-add="cash"'), 'Back returns to the menu');
+  await tap({ add: 'cash' }, true);
+  await submit('add', { amt: '45', dir: 'dr', desc: 'Auto', date: today, acct: 'cash', cat: 'Transport' });
+  assert.equal(S.sheet, null, 'sheet closed');
+  const t = list().find(x => x.desc === 'Auto');
+  assert.deepEqual([t.amt, t.c, t.acct], [45, 'Transport', 'cash']);
+  assert.ok(text(views.txns()).includes('Auto'));
+});
+
+test('paste SMS: a missed bank SMS becomes a transaction; junk is refused with a message', async () => {
+  await fresh();
+  await tap({ act: 'add' }); await tap({ add: 'sms' }, true);
+  await submit('sms', { text: 'hello there' });
+  assert.match(nodes['#status'].textContent, /Couldn't read/);
+  assert.ok(S.sheet, 'sheet stays open on error');
+  await submit('sms', { text: `ICICI Bank Acct XX321 debited for Rs 85.00 on ${today.slice(8)}-Dec-26; S R Mart credited. UPI:600000000901. Call 18002662 for dispute.` });
+  assert.equal(S.sheet, null);
+  assert.equal(list().find(t => t.desc === 'S R Mart').c, 'Groceries');
+});
+
+test('import: an SC CSV file is read, the account is detected, the sheet closes', async () => {
+  await fresh();
+  const csv = ["Supervalue Savings a/c,'99912344567,INR,\"1,000.00 CR\"", '', 'Account transactions shown:,01/11/2026 To 02/12/2026', '',
+    '\tDate,Transaction,Currency,Deposit,Withdrawal,Running Balance',
+    '\t\t30/11/2026,"NEFT|HDFCN52026113002535148 ACME AEROSPACE P",INR,"13,333.00","","13,333.00"'].join('\n');
+  await tap({ act: 'add' }); await tap({ add: 'import' }, true);
+  await submit('import', { acct: '', file: { arrayBuffer: async () => new TextEncoder().encode(csv).buffer } });
+  assert.equal(S.sheet, null);
+  assert.match(nodes['#status'].textContent, /Imported 1 new/);
+  assert.equal(list()[0].acct, 'SC-4567');
+});
+
+test('sort: unknown person → "A friend" → what for (just this payment); a shop is learned for next time', async () => {
+  await fresh([tx('a', today, 328, 'dr', 'Jane Doe S'), tx('b', today, 60, 'dr', 'Richard Roe'), tx('c', today, 90, 'dr', 'Richard Roe', { raw: 'x2' })]);
+  await tap({ act: 'sort' });
+  assert.match(text(sheet()), /3 to sort/);
+  const first = S.sheet.ids[0], firstDesc = list().find(t => t.id === first).desc;
+  const who = firstDesc === 'Jane Doe S' ? 'friend' : 'shop';
+  assert.ok(has(sheet(), 'data-who="friend"') && has(sheet(), 'data-who="me"'), 'asks who first');
+  // go through the queue: Jane is a friend (movie = Entertainment), Manoj is a shop (Food)
+  for (let i = 0; i < 3 && S.sheet; i++) {
+    const t = list().find(x => x.id === S.sheet.ids[0]);
+    if (has(sheet(), 'data-who=')) await tap({ who: t.desc === 'Jane Doe S' ? 'friend' : 'shop' }, true);
+    assert.ok(has(sheet(), 'data-pick='), 'then asks what for');
+    await tap({ pick: t.desc === 'Jane Doe S' ? 'Entertainment' : 'Food' }, true);
+  }
+  assert.ok(who);
+  const by = d => list().filter(t => t.desc === d).map(t => t.c);
+  assert.deepEqual(by('Jane Doe S'), ['Entertainment']);
+  assert.deepEqual(by('Richard Roe'), ['Food', 'Food'], 'one answer covered both payments to the shop');
+  assert.equal(S.doc.learned['jane doe s'].friend, true);
+  assert.equal(S.doc.learned['jane doe s'].cat, undefined, "a friend's category is never learned");
+  assert.equal(S.sheet, null, 'queue finished');
+});
+
+test('sort: "Me (my account)" makes it a self-transfer; Skip moves on without answering', async () => {
+  await fresh([tx('a', today, 500, 'dr', 'MR JOHN DOE'), tx('b', today, 70, 'dr', 'Someone')]);
+  await tap({ act: 'sort' });
+  const firstDesc = list().find(t => t.id === S.sheet.ids[0]).desc;
+  await tap({ act: 'sheetskip' }, true);
+  assert.equal(S.sheet.ids.length, 1);
+  await tap({ who: 'me' }, true);
+  assert.equal(S.sheet, null);
+  const other = firstDesc === 'MR JOHN DOE' ? 'Someone' : 'MR JOHN DOE';
+  assert.equal(list().find(t => t.desc === other).c, 'Transfer');
+  assert.match(text(views.txns()), /Self-transfer/);
+});
+
+test('details: tap a row → change category → Done; manual entries can be deleted', async () => {
+  await fresh([tx('a', today, 120, 'dr', 'Go Grab'), tx('m', today, 30, 'dr', 'Chai', { src: 'manual', acct: 'cash' })]);
+  assert.ok(has(views.txns(), 'data-open="a"'), 'rows are tappable');
+  await tap({ open: 'a' });
+  assert.ok(has(sheet(), 'data-pick="Food" style') && has(sheet(), 'aria-pressed="true"'), 'current category highlighted');
+  assert.ok(!has(sheet(), 'data-del='), 'bank transactions cannot be deleted');
+  await tap({ pick: 'Groceries' }, true);
+  assert.equal(S.sheet, null);
+  assert.equal(list().find(t => t.id === 'a').c, 'Groceries');
+  await tap({ open: 'm' });
+  assert.ok(has(sheet(), 'data-del="m"'));
+  await tap({ del: 'm' }, true);
+  assert.equal(list().find(t => t.id === 'm'), undefined);
+});
+
+test('amounts show to two decimals: ₹1,234.50/- (rows, details, account balances)', async () => {
+  await fresh([tx('a', today, 1234.5, 'dr', 'Go Grab', { bal: 19367.38 })]);
+  assert.ok(text(views.txns()).includes('₹1,234.50/-'));
+  await tap({ open: 'a' });
+  assert.ok(text(sheet()).includes('₹1,234.50/-'));
+  await tap({ act: 'sheetclose' });
+  S.tab = 'today';
+  assert.ok(text(views.today()).includes('₹19,367.38/-'), 'account balance');
+});
+
+test('search: by payee, amount (with or without commas), UPI reference; across months; typing updates in place', async () => {
+  await fresh([tx('a', today, 1250, 'dr', 'Go Grab', { ref: '633593995963' }), tx('b', '2026-03-10', 374, 'dr', 'BURRITO RESTAURANTS'), tx('c', today, 20, 'dr', 'Chai Point')]);
+  const typing = async q => on.input({ target: { dataset: { search: '' }, value: q } });
+  await typing('burrito');
+  assert.ok(text(nodes['#results'].innerHTML).includes('BURRITO RESTAURANTS'), 'older month found');
+  await typing('1,250');
+  assert.ok(text(nodes['#results'].innerHTML).includes('Go Grab') && !text(nodes['#results'].innerHTML).includes('Chai'));
+  await typing('633593995963');
+  assert.match(text(nodes['#results'].innerHTML), /1 match/);
+  await typing('zzz');
+  assert.match(text(nodes['#results'].innerHTML), /No matches/);
+  await typing('');
+  assert.ok(text(nodes['#results'].innerHTML).includes('Chai Point'), 'empty search: back to the month');
+  await typing('burrito');
+  assert.ok(views.txns().includes('data-act="clearsearch"'), 'clear button in the search bar');
+  await tap({ act: 'clearsearch' });
+  assert.equal(S.q, '');
+  assert.ok(nodes['#app'].innerHTML.includes('class="mnav"') && !nodes['#app'].innerHTML.includes('BURRITO'), 'cleared: back to the month view');
+});
+
+test('remember: on for a new shop in the sort queue; correcting one payment later marks the payee mixed', async () => {
+  await fresh([tx('a', today, 250, 'dr', 'Richard Roe'), tx('b', today, 300, 'dr', 'Richard Roe', { raw: 'x' })]);
+  await tap({ act: 'sort' });
+  await tap({ who: 'shop' }, true);
+  assert.ok(sheet().includes('data-remember checked'), 'new shop: remember is on');
+  await tap({ pick: 'Food' }, true);
+  assert.equal(S.doc.learned['richard roe'].cat, 'Food');
+  assert.equal(S.sheet, null, 'both payments covered by one answer');
+  await tap({ open: 'b' });
+  assert.ok(sheet().includes('data-remember') && !sheet().includes('data-remember checked'), 'details: just this payment by default');
+  await tap({ pick: 'Education' }, true);
+  assert.equal(list().find(t => t.id === 'b').c, 'Education');
+  assert.equal(list().find(t => t.id === 'a').c, 'Food', 'the other payment keeps its category');
+  assert.equal(S.doc.learned['richard roe'].mixed, true, 'payee now asked about each time');
+});
+
+test('Today: bars are stacked in category colours; tapping a day shows its % breakdown and payments', async () => {
+  const yday = new Date(Date.now() - 864e5).toISOString().slice(0, 10);
+  await fresh([tx('a', yday, 300, 'dr', 'Go Grab'), tx('b', yday, 100, 'dr', 'S R Mart'), tx('c', today, 50, 'dr', 'Go Grab')]);
+  S.tab = 'today'; S.selDay = undefined;
+  let h = views.today();
+  assert.ok(h.includes(`data-day="${yday}"`) && h.includes('<b style="--c:var(--c1)'), 'coloured segments in the bars');
+  assert.match(text(h), /Today ₹50\.00\/- spent/);
+  await tap({ day: yday });
+  h = text(views.today());
+  assert.match(h, /₹400\.00\/- spent/);
+  assert.ok(h.includes('Food ₹300.00/- 75%') && h.includes('Groceries ₹100.00/- 25%'), 'percentage breakdown');
+  assert.ok(h.includes('S R Mart'), "that day's payments listed");
+  await fresh(Array.from({ length: 9 }, (_, i) => tx('t' + i, today, 10 + i, 'dr', 'Go Grab ' + i)));
+  S.tab = 'today'; S.selDay = undefined;
+  h = views.today();
+  assert.ok(h.includes('class="scrolly more"') && text(h).includes('9 payments'), "a busy day scrolls inside its card instead of growing the page");
+});
+
+test('filters and month arrows', async () => {
+  await fresh([tx('a', today, 120, 'dr', 'Go Grab'), tx('b', today, 500, 'cr', 'ACME', { cat: 'Income:Other' }), tx('c', today, 99, 'dr', 'Pal', { cat: 'Lending' })]);
+  await tap({ filter: 'spent' });
+  let h = text(views.txns());
+  assert.ok(h.includes('Go Grab') && !h.includes('ACME') && !h.includes('Pal'));
+  await tap({ filter: 'lending' });
+  h = text(views.txns());
+  assert.ok(h.includes('Pal') && h.includes('owes you'));
+  const m = S.month;
+  await tap({ act: 'mprev' });
+  assert.notEqual(S.month, m);
+  assert.match(text(views.txns()), /Nothing here this month/);
+  await tap({ act: 'mnext' });
+  assert.equal(S.month, m);
+  assert.ok(views.txns().includes('aria-label="Next month" disabled'), 'cannot go past the current month');
+});
+
+// ---- Settings ------------------------------------------------------------------------------------------------------
+test('settings: each section shows its value and saves on its own', async () => {
+  await fresh([tx('a', today, 120, 'dr', 'Go Grab')]);
+  let h = text(views.settings());
+  for (const s of ['Your name Not set', 'Spending 30% of stipend', 'Income Stipend → SC', 'Investing ₹2,500 MF · 80% stocks', 'SIP ₹2,500 on day 20 · ICICI', 'Known payees 0', 'Your extra rules 0'])
+    assert.ok(h.includes(s), s);
+  await submit('settings', { selfMatch: 'johnny' });
+  await submit('settings', { spendPct: '25', contractSpendPct: '10', graceDays: '3' });
+  await submit('settings', { stipendBank: 'SC', contractBank: 'ICICI', stipendMatch: 'acme', contractMatch: '' });
+  await submit('settings', { mfFixed: '3000', stocksPct: '70' });
+  await submit('settings', { sipAmount: '3000', sipDay: '21', sipBank: 'ICICI', sipBuffer: '200' });
+  await submit('settings', { rules: 'campus canteen => Food' });
+  const s = S.doc.settings;
+  assert.deepEqual([s.selfMatch, s.spendPct, s.contractSpendPct, s.graceDays, s.stipendMatch, s.mfFixed, s.stocksPct, s.sipAmount, s.sipDay, s.sipBuffer, s.rules],
+    ['johnny', 25, 10, 3, 'acme', 3000, 70, 3000, 21, 200, 'campus canteen => Food']);
+  h = text(views.settings());
+  assert.ok(h.includes('Your name johnny') && h.includes('Spending 25% of stipend') && h.includes('SIP ₹3,000 on day 21') && h.includes('Your extra rules 1'));
+});
+
+test('settings: invalid input is refused with a clear message and nothing is saved', async () => {
+  await fresh();
+  const before = JSON.stringify(S.doc.settings);
+  for (const [v, msg] of [[{ spendPct: '130' }, /between 0 and 100/], [{ sipDay: '40' }, /between 1 and 31/], [{ selfMatch: '(oops' }, /valid name pattern/], [{ selfMatch: 'ab' }, /at least 3 letters/]]) {
+    await submit('settings', v);
+    assert.match(nodes['#status'].textContent, msg);
+  }
+  assert.equal(JSON.stringify(S.doc.settings), before);
+});
+
+test('settings: known payees can be forgotten; unrecognised messages dismissed', async () => {
+  await fresh([tx('a', today, 120, 'dr', 'Manoj Stall')]);
+  S.doc.learned = { 'manoj stall': { cat: 'Food', updatedAt: 1 }, 'john smith': { friend: true, updatedAt: 1 } };
+  S.doc.unparsed = { u1: { text: 'weird bank text', from: 'AX-BANK', updatedAt: 1 } };
+  let h = views.settings();
+  assert.ok(text(h).includes('Known payees 2') && text(h).includes('Friend: asked per payment') && text(h).includes('Unrecognised messages 1'));
+  await tap({ forget: 'manoj stall' });
+  assert.equal(list().find(t => t.desc === 'Manoj Stall').c, 'Other', 'forgotten: asked again');
+  await tap({ dun: 'u1' });
+  h = text(views.settings());
+  assert.ok(h.includes('Known payees 1') && !h.includes('Unrecognised messages'));
+});
+
+test('settings: copy URL / token buttons; Today asks for your name until it is set', async () => {
+  await fresh([tx('a', today, 500, 'dr', 'MR JOHNNY K')]);
+  await tap({ act: 'copyurl' }); assert.equal(clip, 'https://finance.test/api/inbox');
+  await tap({ act: 'token' }); assert.equal(clip, 'tok');
+  S.tab = 'today';
+  assert.match(text(views.today()), /Self-transfers: what's your first name/);
+  await submit('settings', { selfMatch: 'johnny' });
+  assert.doesNotMatch(text(views.today()), /Self-transfers: what's your first name/);
+  assert.equal(list()[0].c, 'Transfer', 'the payment to yourself is now a self-transfer');
+});
+
+test('guided setup: a new vault walks through 5 steps, each saved; Back works; Finish opens Today', async () => {
+  await fresh([], NEW_USER);
+  S.doc.settings = { ...NEW_USER };
+  app.renderAll();
+  assert.match(text(nodes['#app'].innerHTML), /Step 1 of 5 Welcome/);
+  await submit('ob', { selfMatch: 'jdoe' });
+  assert.match(text(nodes['#app'].innerHTML), /Step 2 of 5 Your income/);
+  await tap({ act: 'obback' });
+  assert.match(text(nodes['#app'].innerHTML), /Step 1 of 5/);
+  await submit('ob', { selfMatch: 'jdoe' });
+  await submit('ob', { incomeName: 'Salary', stipendBank: 'HDFC', stipendMatch: 'acme tech', sideIncomeName: 'Freelance', contractBank: '' });
+  await submit('ob', { spendPct: '40', contractSpendPct: '0', mfFixed: '1000', stocksPct: '60' });
+  await submit('ob', { sipAmount: '0', sipDay: '', sipBank: '' }); // no SIP
+  assert.match(text(nodes['#app'].innerHTML), /Step 5 of 5 Getting transactions in .* Finish/);
+  await submit('ob', {});
+  const s = S.doc.settings;
+  assert.deepEqual([s.onboarded, s.selfMatch, s.stipendBank, s.stipendMatch, s.spendPct, s.mfFixed, s.sipAmount], [true, 'jdoe', 'HDFC', 'acme tech', 40, 1000, 0]);
+  assert.equal(S.tab, 'today');
+  assert.ok(!nodes['#app'].innerHTML.includes('data-form="ob"'), 'setup finished: the app opens');
+});
+
+test('guided setup: skip, run again from Settings, and a SIP without a bank is refused', async () => {
+  await fresh([], NEW_USER);
+  S.doc.settings = { ...NEW_USER };
+  await tap({ act: 'obskip' });
+  assert.equal(S.doc.settings.onboarded, true);
+  await tap({ act: 'obrestart' });
+  assert.equal(S.doc.settings.onboarded, false);
+  assert.match(text(nodes['#app'].innerHTML), /Step 1 of 5/);
+  S.ob = 3;
+  await submit('ob', { sipAmount: '2000', sipDay: '10', sipBank: '' });
+  assert.match(nodes['#status'].textContent, /Pick the bank/);
+  assert.equal(S.ob, 3, 'stays on the step');
+});
+
+test('learning: the app spots a likely salary from imported credits and asks; Yes sets it up, No stops asking', async () => {
+  await fresh([tx('a', '2026-10-31', 20000, 'cr', 'NEFT ACME TECHNOLOGIES PVT LTD', { acct: 'HDFC-1234' }), tx('b', '2026-11-30', 20000, 'cr', 'NEFT ACME TECHNOLOGIES PVT LTD', { acct: 'HDFC-1234' }),
+    tx('c', today, 300, 'cr', 'UPI/1/JOHN SMITH/js@ybl', { raw: 'UPI/1/JOHN SMITH/js@ybl', acct: 'HDFC-1234' })], { ...NEW_USER, onboarded: true, incomeName: 'Salary' });
+  S.tab = 'today';
+  let h = views.today();
+  assert.match(text(h), /Is NEFT ACME TECHNOLOGIES PVT LTD your salary\? ₹20,000.00\/- .* 2 months so far/);
+  assert.ok(h.includes('data-key="acme technologies"') && h.includes('data-bank="HDFC"'));
+  await tap({ income: 'yes', key: 'acme technologies', bank: 'HDFC' });
+  assert.deepEqual([S.doc.settings.stipendMatch, S.doc.settings.stipendBank], ['acme technologies', 'HDFC']);
+  assert.ok(list().filter(t => t.c === 'Income:Stipend').length === 2 && !/Is NEFT ACME/.test(text(views.today())));
+  await fresh([tx('a', '2026-11-30', 20000, 'cr', 'NEFT ACME TECHNOLOGIES PVT LTD')], { ...NEW_USER, onboarded: true });
+  await tap({ income: 'no', key: 'acme technologies' });
+  S.tab = 'today';
+  assert.doesNotMatch(text(views.today()), /Is NEFT ACME/);
+});
+
+test('every screen renders without undefined / NaN', async () => {
+  await fresh([tx('a', today, 120, 'dr', 'Go Grab'), tx('b', today, 13333, 'cr', 'NEFT ACME', { acct: 'SC-4567' })]);
+  for (const v of Object.keys(views)) assert.doesNotMatch(views[v](), /undefined|NaN|\[object/, v);
+  await settle();
+});

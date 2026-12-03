@@ -1,0 +1,372 @@
+// Run: npm test
+// SMS + CSV fixtures below are SYNTHETIC, modelled on common ICICI / Standard Chartered formats.
+// Replace them with your real (redacted) messages and statement headers as they arrive.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseSms, parseStatement, parseStatementFile, addTxn, parseDate, buildRules, categorise, merchantKey, isNoise, ownRules, vague, resolveAcct } from '../web/parse.js';
+import { PROFILE as DEFAULTS } from './profile.mjs';
+import { enrich, summary, merge, streak, addDays, balances, sipCheck, friends } from '../web/budget.js';
+
+const SMS = [
+  ['ICICI Bank Acct XX123 debited for Rs 1,250.00 on 01-Dec-26; SWIGGY credited. UPI:433512345678. Call 18002662 for dispute. SMS BLOCK 123 to 9215676766.', 'AD-ICICIB',
+    { date: '2026-12-01', amt: 1250, dir: 'dr', acct: 'ICICI-123', desc: 'SWIGGY', ref: '433512345678' }],
+  ['Dear Customer, Acct XX123 is credited with Rs 25,000.00 on 02-Dec-26 from ACME UNIVERSITY. UPI:433512345679-ICICI Bank.', 'AD-ICICIB',
+    { date: '2026-12-02', amt: 25000, dir: 'cr', acct: 'ICICI-123', desc: 'ACME UNIVERSITY', ref: '433512345679' }],
+  ['ICICI Bank Account XX123 credited:Rs. 40,000.00 on 05-Dec-26. Info NEFT-N123456789-CONTRACT CLIENT LLP. Available Balance is Rs. 61,250.00.', 'AD-ICICIB',
+    { date: '2026-12-05', amt: 40000, dir: 'cr', acct: 'ICICI-123', desc: 'CONTRACT CLIENT LLP', bal: 61250 }],
+  ['Your a/c XX4567 is debited for INR 499.00 on 03-12-2026 towards UPI/433598765432/NETFLIX. Avl bal INR 10,120.50.', 'VM-SCBANK',
+    { date: '2026-12-03', amt: 499, dir: 'dr', acct: 'SC-4567', desc: 'NETFLIX', ref: '433598765432', bal: 10120.5 }],
+  ['Dear Client, INR 2,000.00 credited to your a/c XX4567 on 04/12/26 by UPI Ref 433321112222 from jsmith@okaxis.', 'VM-SCBANK',
+    { date: '2026-12-04', amt: 2000, dir: 'cr', acct: 'SC-4567', desc: 'jsmith@okaxis', ref: '433321112222' }],
+];
+
+test('parses bank SMS', () => {
+  for (const [text, from, want] of SMS) {
+    const t = parseSms(text, from);
+    for (const [k, v] of Object.entries(want)) assert.equal(t?.[k], v, `${k} in: ${text}`);
+  }
+});
+
+// Real ICICI formats (Dec 2026), names and reference numbers replaced. Note the glued "…676602-Dec-26" ending on the first one.
+const REAL = [
+  ['ICICI Bank Acct XX321 debited for Rs 30.00 on 02-Dec-26; Go Grab credited. UPI:600000000001. Call 18002662 for dispute. SMS BLOCK 321 to 921567676602-Dec-26', 'Food'],
+  ['ICICI Bank Acct XX321 debited for Rs 300.00 on 01-Dec-26; MR JOHN DOE credited. UPI:600000000002. Call 18002662 for dispute. SMS BLOCK 321 to 9215676766', 'Transfer'],
+  ['Dear Customer, Acct XX321 is credited with Rs 250.00 on 01-Dec-26 from JANE ROE. UPI:600000000003-ICICI Bank.', 'Income:Other'],
+  ['ICICI Bank Acct XX321 debited for Rs 140.00 on 30-Nov-26; Richard Roe Junior credited. UPI:600000000004. Call 18002662 for dispute. SMS BLOCK 321 to 9215676766', 'Other'],
+];
+
+// More real ICICI formats: the SIP debit ("Acc", "InfoBIL*…", balance), the bank's SIP notice, local shops.
+const REAL2 = [
+  ['ICICI Bank Acc XX321 debited Rs. 2,500.00 on 20-Nov-26 InfoBIL*BPAY*0012.Avl Bal Rs. 1.13.To dispute call 18002662 or SMS BLOCK 321 to 9215676766', 'BIL*BPAY*0012', 'Invest:MF'],
+  ['ICICI Bank Acct XX321 debited for Rs 205.00 on 28-Nov-26; SHREE MINI MART credited. UPI:600000000021. Call 18002662 for dispute. SMS BLOCK 321 to 9215676766', 'SHREE MINI MART', 'Groceries'],
+  ['ICICI Bank Acct XX321 debited for Rs 85.00 on 28-Nov-26; S R Mart credited. UPI:600000000022. Call 18002662 for dispute. SMS BLOCK 321 to 9215676766', 'S R Mart', 'Groceries'],
+  ['ICICI Bank Acct XX321 debited for Rs 20.00 on 27-Nov-26; M S SRI SAI JUI credited. UPI:600000000023. Call 18002662 for dispute. SMS BLOCK 321 to 9215676766', 'M S SRI SAI JUI', 'Food'],
+  ['ICICI Bank Acct XX321 debited for Rs 1090.00 on 29-Nov-26; Almond House 6 credited. UPI:600000000024. Call 18002662 for dispute. SMS BLOCK 321 to 9215676766', 'Almond House 6', 'Food'],
+  ['Dear Customer, Acct XX321 is credited with Rs 20.00 on 29-Nov-26 from JANE ROE. UPI:600000000025-ICICI Bank.', 'JANE ROE', 'Income:Other'],
+];
+
+test('real ICICI SMS (2): SIP debit recognised by amount + day, balance captured, shops categorised, bank notice ignored', () => {
+  const ts = REAL2.map(([m]) => parseSms(m, ''));
+  assert.deepEqual(ts.map(t => t.desc), REAL2.map(r => r[1]));
+  assert.deepEqual([ts[0].acct, ts[0].amt, ts[0].bal, ts[0].date], ['ICICI-321', 2500, 1.13, '2026-11-20']);
+  const list = enrich(Object.fromEntries(ts.map(t => [t.id, t])), DEFAULTS);
+  assert.deepEqual(ts.map(t => list.find(x => x.id === t.id).c), REAL2.map(r => r[2]));
+  assert.ok(Math.abs(balances(list, {})['ICICI-321'] - (1.13 - 205 - 85 - 20 - 1090 + 20)) < 1e-9, 'running balance from the SIP SMS onwards');
+  const notice = 'Dear Customer, payment of Rs 2500 towards MIRAE ASSET MUTUAL FU is scheduled on 20-Nov-26. Please maintain sufficient balance in your ICICI Bank Account XX1321.';
+  assert.equal(isNoise(notice), true);
+  // a UPI app's alert about an account held at another bank: same account (digits), same payment (UPI ref)
+  const sbi = parseSms('Dear SBI User, your A/c X4567-credited by Rs.1 on 02Dec26 transfer from SOME ONE Ref No 600000000099 -SBI', 'SBIUPI-S');
+  assert.deepEqual([sbi.acct, resolveAcct(sbi.acct, ['SC-4567', 'ICICI-321'], true), sbi.ref], ['SBI-4567', 'SC-4567', '600000000099']);
+  const both = {};
+  addTxn(both, parseSms('Your a/c no. XXXXXXX4567 is credited for Rs. 1.00 on 02-12-2026 17:28 and debited from a/c no. XXXXXXXX1321 (UPI Ref no 600000000099)', ''));
+  assert.equal(addTxn(both, { ...sbi, acct: 'SC-4567' }), false, 'counted once');
+  assert.equal(parseSms(notice, ''), null);
+});
+
+test('real ICICI SMS: parsed and categorised (self transfer by name, vending = food, person-named shop needs one correction)', () => {
+  const s = { ...DEFAULTS, selfMatch: 'john doe' }, ts = REAL.map(([m]) => parseSms(m, ''));
+  assert.deepEqual(ts.map(t => [t.date, t.dir, t.amt, t.acct]), [['2026-12-02', 'dr', 30, 'ICICI-321'], ['2026-12-01', 'dr', 300, 'ICICI-321'],
+    ['2026-12-01', 'cr', 250, 'ICICI-321'], ['2026-11-30', 'dr', 140, 'ICICI-321']]);
+  assert.deepEqual(ts.map(t => t.desc), ['Go Grab', 'MR JOHN DOE', 'JANE ROE', 'Richard Roe Junior']);
+  const list = enrich(Object.fromEntries(ts.map(t => [t.id, t])), s);
+  assert.deepEqual(ts.map(t => list.find(x => x.id === t.id).c), REAL.map(r => r[1]));
+  const taught = enrich(Object.fromEntries(ts.map(t => [t.id, t])), s, { [merchantKey('Richard Roe Junior')]: { cat: 'Food', updatedAt: 1 } });
+  assert.equal(taught.find(x => x.desc === 'Richard Roe Junior').c, 'Food');
+  assert.equal(summary(list, s, '2026-12-02').spentBefore, 0, 'self transfer is not spending');
+});
+
+// Real Standard Chartered formats (Dec 2026), refs and account digits replaced. No bank name and no payee name in them.
+const SC_REAL = [
+  ['Your a/c XX4567 is debited for Rs. 250.00 on 01-12-2026 17:54 and credited to a/c XX0091 (UPI Ref no 600000000011).Plz call 18002586465 if not done by you.', '2026-12-01', 'dr', 250, 'A/c 0091', 'Other'],
+  ['Your a/c no. XXXXXXX4567 is credited for Rs. 300.00 on 01-12-2026 13:00 and debited from a/c no. XXXXXXXX1321 (UPI Ref no 600000000002)', '2026-12-01', 'cr', 300, 'A/c 1321', 'Transfer'],
+  ['Your a/c XX4567 is debited for Rs. 300.00 on 01-12-2026 10:42 and credited to a/c XX1321 (UPI Ref no 600000000012).Plz call 18002586465 if not done by you.', '2026-12-01', 'dr', 300, 'A/c 1321', 'Transfer'],
+  ['Your a/c XX4567 is debited for Rs. 65.00 on 29-11-2026 21:38 and credited to a/c XX0092 (UPI Ref no 600000000013).Plz call 18002586465 if not done by you.', '2026-11-29', 'dr', 65, 'A/c 0092', 'Other'],
+];
+
+test('real SC SMS: detected by helpline / sender, own-account transfers caught from the other account number', () => {
+  const ts = SC_REAL.map(([m], i) => parseSms(m, i === 1 ? 'AX-SCBANK' : '')); // the credit SMS has no helpline: relies on sender ID
+  assert.deepEqual(ts.map(t => [t.date, t.dir, t.amt, t.acct, t.desc]), SC_REAL.map(r => [r[1], r[2], r[3], 'SC-4567', r[4]]));
+  const icici = parseSms(REAL[1][0], ''); // ICICI side of the 13:00 transfer, same UPI ref, opposite direction
+  const all = Object.fromEntries([...ts, icici].map(t => [t.id, t]));
+  assert.equal(Object.keys(all).length, 5, 'same UPI ref on both sides is kept as two legs');
+  const list = enrich(all, DEFAULTS);
+  assert.deepEqual(ts.map(t => list.find(x => x.id === t.id).c), SC_REAL.map(r => r[5]));
+  assert.equal(list.find(x => x.id === icici.id).c, 'Transfer', 'paired with the SC credit even without selfMatch');
+  const taught = enrich(all, DEFAULTS, { [merchantKey('A/c 0091')]: { cat: 'Food', updatedAt: 1 } });
+  assert.deepEqual(['A/c 0091', 'A/c 0092'].map(d => taught.find(x => x.desc === d).c), ['Food', 'Other'], 'learning is per payee account');
+});
+
+test('ignores OTP, collect requests, unknown banks', () => {
+  assert.equal(parseSms('123456 is OTP for txn of INR 500.00 at AMAZON on ICICI Bank card XX9999.', 'ICICIB'), null);
+  assert.equal(parseSms('jsmith@okaxis has requested money of Rs 300.00 from you on Google Pay', 'GPAY'), null);
+  assert.equal(parseSms('Rs 500 debited from your a/c XX1234 at Some Co-op', 'XYZBNK'), null, 'unknown bank');
+  assert.equal(parseSms('Rs 500 debited from your HDFC Bank a/c XX1234 to VPA x@ybl (UPI Ref No 600000000111)', 'AX-HDFCBK').acct, 'HDFC-1234');
+  assert.equal(parseSms('Rs.250.00 debited from a/c **5678 to merchant@icici on 03-12-26. UPI Ref 600000000112', 'VM-AXISBK').acct, 'AXIS-5678', 'sender ID wins over a merchant UPI ID');
+});
+
+test('parses dates', () => {
+  assert.equal(parseDate('on 7-Jan-2027'), '2027-01-07');
+  assert.equal(parseDate('31/12/26'), '2026-12-31');
+  assert.equal(parseDate('2026-12-09'), '2026-12-09');
+  assert.equal(parseDate('nothing here 99/99/99'), null);
+});
+
+const ICICI_CSV = `DETAILED STATEMENT
+,Transactions List - MR X - INR - Savings Account - XXXXXXXX0123
+S No.,Value Date,Transaction Date,Cheque Number,Transaction Remarks,Withdrawal Amount (INR ),Deposit Amount (INR ),Balance (INR )
+1,01/12/2026,01/12/2026,-,UPI/433512345678/SWIGGY/swiggy@icici/Payment,"1,250.00",0.00,48750.00
+2,03/12/2026,03/12/2026,-,BIL/ONL/000123/ZERODHA BROKING,5000.00,0.00,43750.00
+3,03/12/2026,03/12/2026,-,BIL/ONL/000123/ZERODHA BROKING,5000.00,0.00,38750.00
+,,,,Opening balance,,,`;
+
+test('statement import + dedupe against SMS', () => {
+  const rows = parseStatement(ICICI_CSV, 'ICICI-123');
+  assert.equal(rows.length, 3);
+  assert.deepEqual([rows[0].amt, rows[0].dir, rows[0].desc, rows[1].desc], [1250, 'dr', 'SWIGGY', 'ZERODHA BROKING']);
+  const txns = {};
+  assert.equal(addTxn(txns, parseSms(...SMS[0].slice(0, 2))), true);
+  assert.equal(addTxn(txns, parseSms(...SMS[0].slice(0, 2))), false, 'same SMS forwarded twice');
+  assert.deepEqual(rows.map(r => addTxn(txns, r)), [false, true, true], 'SMS dup skipped, two identical statement rows both kept');
+  assert.equal(Object.keys(txns).length, 3);
+});
+
+const tx = (id, date, amt, dir, acct, desc) => ({ id, date, amt, dir, acct, desc, raw: '', updatedAt: 1 });
+// Real-life shape: stipend paid in arrears by NEFT into SC (13,333 pro-rata on 30 Nov), contract pay by NEFT into ICICI.
+const S = { ...DEFAULTS };
+const txns = Object.fromEntries([
+  tx('a', '2026-11-30', 13333, 'cr', 'SC-4567', 'NEFT-ACME UNIVERSITY'),
+  tx('b', '2026-12-04', 10000, 'cr', 'ICICI-123', 'NEFT-CLIENT LLP'),
+  tx('u', '2026-12-03', 500, 'cr', 'SC-4567', 'UPI/433500000001/jsmith@okaxis'), // friend repaying: not stipend
+  tx('c', '2026-12-05', 1000, 'dr', 'ICICI-123', 'SWIGGY'),
+  tx('d', '2026-12-02', 2500, 'dr', 'ICICI-123', 'BSE STAR MF'),
+  tx('e', '2026-12-06', 3000, 'dr', 'ICICI-123', 'IMPS-SELF'), // moved to SC: must not look like stipend
+  tx('f', '2026-12-06', 3000, 'cr', 'SC-4567', 'IMPS-SELF'),
+  tx('g', '2026-12-11', 200, 'dr', 'SC-4567', 'CHAI POINT'),
+  tx('h', '2026-11-30', 999, 'dr', 'SC-4567', 'last month'),
+].map(t => [t.id, t]));
+
+test('income tagged by account: NEFT into SC = stipend, into ICICI = contract, UPI and own transfers are not', () => {
+  const c = Object.fromEntries(enrich(txns, S).map(t => [t.id, t.c]));
+  assert.deepEqual([c.a, c.b, c.u, c.e, c.f], ['Income:Stipend', 'Income:Contract', 'Income:Other', 'Transfer', 'Transfer']);
+  const notPay = ['4 1234567 NACH CR IW: ACME', 'Credit Interest', 'INT.PD:01-10-2026 TO 31-12-2026', 'REFUND ZOMATO'].map(desc => tx('z', '2026-11-12', 4, 'cr', 'SC-4567', desc));
+  assert.deepEqual(notPay.map(t => enrich({ z: t }, S)[0].c), Array(4).fill('Income:Other'), 'dividends, interest, refunds are not stipend');
+});
+
+test('December runs on the stipend received 30 Nov; contract feeds the pool only', () => {
+  const r = summary(enrich(txns, S), S, '2026-12-11');
+  assert.equal(r.stipend, 13333);
+  assert.deepEqual(r.stipendFrom, ['2026-11-30']);
+  assert.ok(Math.abs(r.budget - 3999.9) < 1e-9); // 30% of 13,333
+  assert.ok(Math.abs(r.pool - (13333 * 0.7 + 10000)) < 1e-9);
+  assert.equal(r.spentBefore, 1000); // transfer, MF and last month excluded
+  assert.equal(r.daysLeft, 21);
+  assert.ok(Math.abs(r.allowance - 2999.9 / 21) < 1e-9);
+  assert.equal(r.targets['Invest:MF'], 2500);
+  assert.equal(r.actual['Invest:MF'], 2500);
+});
+
+test('the full 20k landing on 31 Dec funds January, not December', () => {
+  const t2 = { ...txns, j: tx('j', '2026-12-31', 20000, 'cr', 'SC-4567', 'NEFT-ACME UNIVERSITY') };
+  assert.equal(summary(enrich(t2, S), S, '2026-12-31').budget, (13333 * 30) / 100);
+  assert.equal(summary(enrich(t2, S), S, '2027-01-02').budget, 6000);
+  // a late payment on 2 Jan still funds January (grace days), and is not counted again in February
+  const late = { k: tx('k', '2027-01-02', 20000, 'cr', 'SC-4567', 'NEFT-ACME UNIVERSITY') };
+  assert.deepEqual(['2027-01-10', '2027-02-10'].map(d => summary(enrich(late, S), S, d).budget), [6000, 0]);
+});
+
+test('no stipend yet, small pool, last day, overspent', () => {
+  const r = summary([], S, '2026-12-31');
+  assert.deepEqual([r.budget, r.daysLeft, r.allowance], [0, 1, 0]);
+  const small = summary(enrich({ s: tx('s', '2026-11-30', 3000, 'cr', 'SC-1', 'NEFT') }, S), S, '2026-12-31');
+  assert.deepEqual(small.targets, { 'Invest:MF': 2100, 'Invest:Stocks': 0, 'Invest:Emergency': 0 });
+  const over = summary(enrich({ s: tx('s', '2026-11-30', 10000, 'cr', 'SC-1', 'NEFT'), x: tx('x', '2026-12-01', 5000, 'dr', 'SC-1', 'x') }, S), S, '2026-12-10');
+  assert.equal(over.allowance, 0);
+});
+
+test('auto-categorises Indian merchants, ignores bank boilerplate, learns from corrections', () => {
+  const rules = buildRules(DEFAULTS);
+  const cat = (desc, raw = '', dir = 'dr', learned) => categorise({ desc, raw, dir }, rules, learned);
+  assert.equal(cat('SWIGGY'), 'Food');
+  assert.equal(cat('SWIGGY INSTAMART'), 'Groceries');
+  assert.equal(cat('x', 'UPI/1/x/blinkit.payu@hdfcbank/Pay'), 'Groceries'); // via VPA
+  assert.equal(cat('IRCTC CF'), 'Travel');
+  assert.equal(cat('RAPIDO'), 'Transport');
+  assert.equal(cat('NETFLIX'), 'Entertainment');
+  assert.equal(cat('AMAZON PRIME VIDEO'), 'Entertainment');
+  assert.equal(cat('COLA HOUSE'), 'Other', 'ola needs a word boundary');
+  assert.equal(cat('jsmith@okaxis', 'Available Balance is Rs 10. Call for dispute'), 'Other', 'boilerplate never matches');
+  const learned = { [merchantKey('jsmith@okaxis')]: { cat: 'Food', updatedAt: 1 } };
+  assert.equal(cat('jsmith@okaxis', '', 'dr', learned), 'Food');
+  assert.equal(cat('jsmith@okaxis', '', 'cr', learned), 'Income:Other', 'a learned spend category never applies to money received');
+});
+
+test('streak counts days within allowance, stops at an overspend, ignores days before first txn', () => {
+  const list = enrich(txns, S);
+  assert.equal(streak(list, S, '2026-12-11'), 5); // 6th..10th; ₹1000 on the 5th beat that day's ~₹148 allowance
+  const over = enrich({ ...txns, z: tx('z', '2026-12-09', 3000, 'dr', 'SC-4567', 'PHONE') }, S);
+  assert.equal(streak(over, S, '2026-12-11'), 1); // only the 10th
+  assert.equal(streak([], S, '2026-12-11'), 0);
+  assert.equal(addDays('2026-12-31', 1), '2027-01-01');
+});
+
+test('balances: anchor + later transactions; unknown until anchored', () => {
+  const L = enrich(Object.fromEntries([
+    tx('p', '2026-12-01', 100, 'dr', 'ICICI-321', 'A'), tx('q', '2026-12-05', 40, 'dr', 'ICICI-321', 'B'), tx('r', '2026-12-06', 500, 'cr', 'ICICI-321', 'C'),
+    tx('s', '2026-12-02', 50, 'dr', 'SC-4567', 'D'),
+  ].map(t => [t.id, t])), DEFAULTS);
+  assert.deepEqual(balances(L, {}), { 'ICICI-321': null, 'SC-4567': null });
+  const anchors = { 'ICICI-321': { bal: 1000, at: Date.parse('2026-12-03'), updatedAt: 1 } };
+  assert.deepEqual(balances(L, anchors), { 'ICICI-321': 1000 - 40 + 500, 'SC-4567': null });
+  const withSmsBal = enrich({ t: { ...tx('t', '2026-12-07', 10, 'dr', 'ICICI-321', 'E'), bal: 2000 } }, DEFAULTS);
+  assert.equal(balances(withSmsBal, anchors)['ICICI-321'], 2000, 'newer SMS balance replaces the older anchor');
+});
+
+test('SIP check: remind on the 19th if ICICI cannot cover SIP + buffer; not after it is paid', () => {
+  const S2 = { ...DEFAULTS }, at = d => ({ bal: 1200, at: Date.parse(d), updatedAt: 1 });
+  const L = enrich({}, S2);
+  let c = sipCheck(L, S2, '2026-12-11', { 'ICICI-321': at('2026-12-10') });
+  assert.deepEqual([c.due, c.remind, c.bal, c.short, c.need], ['2026-12-20', '2026-12-19', 1200, 1800, true]); // 2500 + 500 buffer − 1200
+  c = sipCheck(L, S2, '2026-12-11', { 'ICICI-321': { ...at('2026-12-10'), bal: 5000 } });
+  assert.deepEqual([c.short, c.need], [0, false]);
+  assert.equal(sipCheck(L, S2, '2026-12-11', {}).need, true, 'unknown balance still reminds');
+  assert.equal(sipCheck(L, S2, '2026-12-21', {}).due, '2027-01-20', 'after the 20th, next month');
+  assert.equal(sipCheck(L, { ...S2, sipDay: 31 }, '2027-02-10', {}).due, '2027-02-28', 'clamped to month end');
+  const paid = enrich({ m: tx('m', '2026-12-20', 2500, 'dr', 'ICICI-321', 'BSE STAR MF') }, S2);
+  assert.deepEqual(['paid', 'need'].map(k => sipCheck(paid, S2, '2026-12-20', {})[k]), [true, false]);
+});
+
+// SC online-banking "Account transactions" .txt export: same fixed-width layout as the real one, fake data.
+const scLine = (date, desc, dep, wd, bal) => date.padEnd(16) + desc.padEnd(55) + '\tINR' + (dep ? dep.padStart(28) + bal.padStart(42) : wd.padStart(49) + bal.padStart(21));
+const SC_TXT = [
+  'Supervalue Savings a/c 99912344567          INR        19,367.38 CR        ', '',
+  'Account transactions shown:25/11/2026 To 02/12/2026', '',
+  'Date            Transaction                                             Currency                Deposit           Withdrawal      Running Balance',
+  scLine('01/12/2026', 'UPI/600000000011/ CAMPUS FOOD COURT/0000000A0', '', '250.00', '19,367.38'),
+  scLine('01/12/2026', 'UPI/600000000031/ CAMPUS FOOD COURT/0000000A0', '', '375.00', '19,617.38'),
+  scLine('01/12/2026', 'UPI/600000000002/ 999900001321/JOHN.DOE@OKIC', '300.00', '', '19,992.38'),
+  scLine('01/12/2026', 'UPI/600000000012/ JOHN DOE/JOHN.DOE@OKIC', '', '300.00', '19,692.38'),
+  scLine('30/11/2026', 'NEFT|HDFCN52026113002535148 ACME AEROSPACE P', '13,333.00', '', '19,992.38'),
+  scLine('30/11/2026', 'UPI/600000000041/ GO GRAB/PAYTM.D12986753104@PT', '', '80.00', '6,659.38'),
+  scLine('25/11/2026', 'UPI/600000000042/ GO GRAB/PAYTM.D12986753104@PT', '', '120.00', '6,739.38'), '',
+  'Current Balance\t\t\tINR \t\t19,367.38 CR',
+].join('\n');
+
+test('SC .txt export: account from header, directions, payees, stipend, self transfers, dedupe + balance backfill', () => {
+  const rows = parseStatementFile(SC_TXT);
+  assert.equal(rows.length, 7);
+  assert.ok(rows.every(r => r.acct === 'SC-4567'));
+  const by = Object.fromEntries(rows.map(r => [r.desc + ' ' + r.amt, r.dir]));
+  assert.deepEqual(by, { 'GO GRAB 120': 'dr', 'GO GRAB 80': 'dr', 'ACME AEROSPACE P 13333': 'cr', 'JOHN DOE 300': 'dr',
+    'JOHN.DOE@OKIC 300': 'cr', 'CAMPUS FOOD COURT 375': 'dr', 'CAMPUS FOOD COURT 250': 'dr' });
+  // SMS first (SC SMS has no payee or balance), then the statement
+  const txns = {};
+  addTxn(txns, parseSms(SC_REAL[0][0], ''));
+  const added = rows.map(r => addTxn(txns, r));
+  assert.equal(added.filter(Boolean).length, 6, 'the SMS-captured 250 is not added twice');
+  const sms = Object.values(txns).find(t => t.src === 'sms');
+  assert.deepEqual([sms.desc, sms.bal], ['CAMPUS FOOD COURT', 19367.38], 'statement fills in payee + balance');
+  const s = { ...DEFAULTS, selfMatch: 'john.?doe' }, list = enrich(txns, s);
+  const c = d => list.filter(t => t.desc === d).map(t => t.c);
+  assert.deepEqual(c('ACME AEROSPACE P'), ['Income:Stipend']);
+  assert.deepEqual([...c('JOHN DOE'), ...c('JOHN.DOE@OKIC')], ['Transfer', 'Transfer']);
+  assert.equal(balances(list, {})['SC-4567'], 19367.38);
+  assert.equal(parseStatementFile(SC_TXT).map(r => addTxn(txns, r)).filter(Boolean).length, 0, 're-import adds nothing');
+});
+
+// SC online-banking CSV export: same data as the .txt, different layout (fake data).
+const SC_CSV = [
+  "Supervalue Savings a/c,'99912344567,INR,\"19,373.38 CR\"", '',
+  'Account transactions shown:,01/11/2026 To 02/12/2026', '',
+  '\tDate,Transaction,Currency,Deposit,Withdrawal,Running Balance',
+  '\t\t02/12/2026,"UPI/600000000051/ 999900001321/JOHN.DOE@OKIC",INR,"1.00","","19,373.38"',
+  '\t\t01/12/2026,"UPI/600000000011/ CAMPUS FOOD COURT/0000000A0",INR,"","250.00","19,372.38"',
+  '\t\t30/11/2026,"NEFT|HDFCN52026113002535148 ACME AEROSPACE P",INR,"13,333.00","","19,622.38"',
+  '\t\t02/11/2026,"UPI/600000000052/ BURRITO RESTAURANTS PRIVATE L",INR,"","374.00","6,289.38"', '',
+  '\tCurrent Balance,"INR 19,373.38 CR"',
+].join('\n');
+
+test('SC .csv export: account from header, rows, payees, stipend, dedupe with the .txt / SMS', () => {
+  const rows = parseStatementFile(SC_CSV);
+  assert.equal(rows.length, 4);
+  assert.ok(rows.every(r => r.acct === 'SC-4567'));
+  assert.deepEqual(rows.map(r => [r.date, r.dir, r.amt, r.desc]), [
+    ['2026-11-02', 'dr', 374, 'BURRITO RESTAURANTS PRIVATE L'], ['2026-11-30', 'cr', 13333, 'ACME AEROSPACE P'],
+    ['2026-12-01', 'dr', 250, 'CAMPUS FOOD COURT'], ['2026-12-02', 'cr', 1, 'JOHN.DOE@OKIC']]);
+  const txns = {};
+  addTxn(txns, parseSms(SC_REAL[0][0], '')); // the 250 to the campus food court, by SMS
+  assert.deepEqual(rows.map(r => addTxn(txns, r)), [true, true, false, true]);
+  assert.equal(parseStatementFile(SC_TXT).map(r => addTxn(txns, r)).filter(t => t).length, 5, 'the .txt export of the same account only adds what the CSV lacked (stipend row matched without a ref)');
+  assert.equal(enrich(txns, DEFAULTS).find(t => t.desc === 'ACME AEROSPACE P').c, 'Income:Stipend');
+});
+
+test('friends: payee is a friend once; each payment gets its own purpose; lending is not spending; shares back reduce spending', () => {
+  const learned = { [merchantKey('JOHN SMITH')]: { friend: true, updatedAt: 1 }, [merchantKey('Jane Doe Smith')]: { friend: true, updatedAt: 1 },
+    [merchantKey('Go Grab')]: { cat: 'Food', updatedAt: 1 } };
+  const L0 = {
+    a: { ...tx('a', '2026-12-01', 500, 'dr', 'ICICI-321', 'JOHN SMITH'), cat: 'Lending' }, // lent to John
+    b: { ...tx('b', '2026-12-03', 200, 'cr', 'ICICI-321', 'JOHN SMITH'), cat: 'Lending' }, // John paid some back
+    c: { ...tx('c', '2026-12-04', 328, 'dr', 'ICICI-321', 'JANE DOE S'), cat: 'Entertainment' }, // my movie ticket, Jane booked it
+    d: { ...tx('d', '2026-12-05', 150, 'cr', 'SC-4567', 'Jane Doe Smith'), cat: 'Food' }, // Jane's half of a dinner I paid
+    e: tx('e', '2026-12-05', 300, 'dr', 'SC-4567', 'Food Plaza'), // that dinner (merchant, rule-less here → Other)
+    f: tx('f', '2026-12-06', 90, 'dr', 'ICICI-321', 'JOHN SMITH'), // not sorted yet
+    g: tx('g', '2026-12-06', 40, 'dr', 'ICICI-321', 'Go Grab'),
+  };
+  const S2 = { ...DEFAULTS }, L = enrich(L0, S2, learned), by = Object.fromEntries(L.map(t => [t.id, t]));
+  assert.deepEqual(['a', 'b', 'c', 'd', 'f', 'g'].map(id => [by[id].c, by[id].friend]),
+    [['Lending', true], ['Lending', true], ['Entertainment', true], ['Food', true], ['Other', true], ['Food', false]],
+    'friend payments never inherit a category; "JANE DOE S" (cut short) is still Jane');
+  const r = summary(L, S2, '2026-12-07');
+  assert.equal(r.spentBefore, 328 - 150 + 300 + 90 + 40, 'lending excluded; share back reduces; unsorted friend payment counts (cautious)');
+  assert.deepEqual(friends(L).map(g => [g.name, g.net]), [['JOHN SMITH', 300]], 'only Lending moves the friend balance');
+  assert.equal(categorise({ desc: 'JOHN SMITH', raw: '', dir: 'dr' }, buildRules(S2), { 'john smith': { cat: 'Friends', updatedAt: 1 } }), 'Other', 'old "Friends" category read as friend');
+});
+
+test('unnamed payees (bank name, masked UPI ID, bare code) are not guessed or learned, but the SIP is still recognised', () => {
+  const v = ['YES BANK', 'ICICI Bank', 'State Bank', 'XX8885@ptyes', 'XXypay@icici', 'BIL*BPAY*0012', '93 885', ''];
+  const named = ['S R Mart', 'SHREE MINI', 'Go Grab', 'CAMPUS FOOD COURT', 'chandankck', 'B81 RATNAD', 'A/c 0053', 'MC DONALDS', 'ONE97 COMM'];
+  assert.deepEqual(v.map(vague), v.map(() => true));
+  assert.deepEqual(named.map(vague), named.map(() => false));
+  const rules = buildRules(DEFAULTS), learned = { [merchantKey('YES BANK')]: { cat: 'Food', updatedAt: 1 } };
+  assert.equal(categorise({ desc: 'YES BANK', raw: '', dir: 'dr', acct: 'ICICI-321', amt: 99, date: '2026-12-03' }, rules, learned), 'Other', 'no learned guess');
+  assert.equal(categorise({ desc: 'BIL*BPAY*0012', raw: '', dir: 'dr', acct: 'ICICI-321', amt: 2500, date: '2026-12-20' }, rules), 'Invest:MF', 'SIP by amount + day');
+  const L = enrich({ y: tx('y', '2026-12-03', 99, 'dr', 'ICICI-321', 'YES BANK') }, DEFAULTS);
+  assert.equal(L[0].vague, true);
+});
+
+test('broker money both ways is investing (never spending/income); the target counts money in minus payouts', () => {
+  const L = enrich(Object.fromEntries([
+    tx('f', '2026-12-03', 3000, 'dr', 'SC-4567', 'ZERODHA BROKING LIMITED'), // funding the trading account
+    tx('p', '2026-12-09', 1000, 'cr', 'SC-4567', 'ZERODHA BROKING LIMITED-DSCNB A'), // payout back
+    tx('m', '2026-12-04', 2000, 'dr', 'SC-4567', 'MONARCH NETWORTH CAPITAL'),
+  ].map(t => [t.id, t])), DEFAULTS);
+  assert.deepEqual(L.map(t => t.c).sort(), ['Invest:Stocks', 'Invest:Stocks', 'Invest:Stocks']);
+  const r = summary(L, DEFAULTS, '2026-12-10');
+  assert.deepEqual([r.spentBefore, r.contract, r.actual['Invest:Stocks']], [0, 0, 4000]);
+});
+
+test('a payee is only a default: mixed payees and money from a shop are asked about, with the usual guess', () => {
+  const learned = { [merchantKey('CAMPUS FOOD COURT')]: { cat: 'Food', updatedAt: 1 } };
+  const T = Object.fromEntries([tx('a', '2026-12-01', 250, 'dr', 'SC-4567', 'CAMPUS FOOD COURT'), { ...tx('b', '2026-12-02', 500, 'cr', 'SC-4567', 'CAMPUS FOOD COURT'), raw: 'UPI/600000000071/CAMPUS FOOD COURT/0000000A0' }].map(t => [t.id, t]));
+  let L = enrich(T, DEFAULTS, learned), by = Object.fromEntries(L.map(t => [t.id, t]));
+  assert.deepEqual([by.a.c, by.a.ask, by.b.c, by.b.ask], ['Food', false, 'Income:Other', true], 'money FROM a food place: asked');
+  L = enrich(T, DEFAULTS, { [merchantKey('CAMPUS FOOD COURT')]: { cat: 'Food', mixed: true, updatedAt: 1 } });
+  by = Object.fromEntries(L.map(t => [t.id, t]));
+  assert.deepEqual([by.a.c, by.a.ask], ['Food', true], 'mixed payee: guessed Food, still asked');
+});
+
+test('settings keep only your own rules; an old saved copy of the built-in list is ignored', () => {
+  const t = desc => categorise({ desc, raw: '', dir: 'dr' }, buildRules({ ...DEFAULTS, rules: 'acme canteen => Food' }));
+  assert.deepEqual([t('ACME CANTEEN'), t('Go Grab'), t('MC DONALDS')], ['Food', 'Food', 'Food']);
+  const oldCopy = { ...DEFAULTS, rules: 'swiggy|zomato|blinkit => Food\namazon => Shopping' }; // what Settings used to save
+  assert.equal(ownRules(oldCopy), '');
+  assert.equal(categorise({ desc: 'S R Mart', raw: '', dir: 'dr' }, buildRules(oldCopy)), 'Groceries', 'built-in list still applies');
+});
+
+test('merge is last-write-wins per record, tombstones sync', () => {
+  const a = { txns: { x: { updatedAt: 1, cat: 'Food' }, y: { updatedAt: 5 } }, holdings: {}, settings: { updatedAt: 2, spendPct: 30 } };
+  const b = { txns: { x: { updatedAt: 3, cat: 'Bills' }, y: { updatedAt: 4, deleted: true } }, settings: { updatedAt: 1 } };
+  const m = merge(a, b);
+  assert.equal(m.txns.x.cat, 'Bills');
+  assert.equal(m.txns.y.deleted, undefined);
+  assert.equal(m.settings.spendPct, 30);
+});

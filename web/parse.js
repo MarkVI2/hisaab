@@ -1,0 +1,276 @@
+// Bank SMS + statement CSV parsing and categorising. Pure functions, tested in test/parse.test.mjs.
+// ponytail: regexes are generic heuristics tuned on sample ICICI / Standard Chartered formats.
+// Unparsed SMS are kept in the vault (doc.unparsed) so a new format never loses data; add a fixture + tweak when one shows up.
+
+const AMT = /(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)/i;
+const DR = /\b(?:debited|spent|paid|sent|withdrawn|transferred)\b/i;
+const CR = /\b(?:credited|received|deposited|refunded)\b/i;
+const ACC = /\b(?:a\/c|acct|account|acc|ac)\.?\s*(?:no\.?\s*)?[x*]*(\d{3,6})\b/i;
+const REF = /\bupi[\/:\s-]*(?:ref(?:erence)?\.?\s*(?:no\.?)?\s*:?\s*)?(\d{12})\b|\bref(?:erence)?\.?\s*(?:no\.?)?\s*:?\s*(\d{12})\b/i;
+const BAL = /\b(?:avl|avail(?:able)?)\.?\s*bal(?:ance)?\.?(?:\s*is)?\s*:?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?)/i;
+const SKIP = /\botp\b|one.?time.?password|requested money|has requested|collect request|will be (?:debited|credited)|is due|due (?:on|by)|declined|failed|unsuccessful|insufficient|e-?mandate (?:is )?(?:registered|set)|is scheduled on|maintain sufficient balance/i;
+const DESC = [
+  /;\s*([^.;]+?)\s+credited/i, // ICICI: "...; SWIGGY credited."
+  /([\w.\-]+@[a-z]+)\b/i, // VPA
+  /\binfo[:\s]*([^.]+?)(?=\.|$)/i, // "Info NEFT-...-NAME." / "InfoBIL*BPAY*0012."
+  /\b(?:to|from|towards|at)\s+(?!your\b|a\/c\b|ac\b)(.+?)(?=\s*(?:[.;]\s|[.;]?$|\bon\s|\bref\b|\bavl\b))/i,
+];
+const MON = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+
+const num = s => +String(s).replace(/[^\d.]/g, '') || 0;
+const pad = n => String(n).padStart(2, '0');
+export const localDate = (ms = Date.now()) => new Date(ms - new Date(ms).getTimezoneOffset() * 6e4).toISOString().slice(0, 10);
+
+export function parseDate(s) {
+  const ok = (y, m, d) => {
+    y = +y < 100 ? 2000 + +y : +y;
+    return m >= 1 && m <= 12 && d >= 1 && d <= 31 && y > 1990 ? `${y}-${pad(m)}-${pad(d)}` : null;
+  };
+  for (const m of s.matchAll(/(\d{4})-(\d{2})-(\d{2})/g)) { const r = ok(m[1], +m[2], +m[3]); if (r) return r; }
+  for (const m of s.matchAll(/(\d{1,2})[-\/ ]([A-Za-z]{3})[a-z]*[-\/ ,]+(\d{2,4})/g)) { const r = ok(m[3], MON[m[2].toLowerCase()], +m[1]); if (r) return r; }
+  for (const m of s.matchAll(/(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})/g)) { const r = ok(m[3], +m[2], +m[1]); if (r) return r; } // Indian dd/mm
+  return null;
+}
+
+// "UPI/433512345678/SWIGGY/swiggy@icici/Payment" -> "SWIGGY"
+// "UPI/6335…/ CAMPUS FOOD COURT/0000000A0" -> "CAMPUS FOOD COURT", "NEFT|HDFCN5202…148 ACME LTD" -> "ACME LTD".
+// Reference-like tokens (8+ chars containing a digit) and rail prefixes are dropped.
+export const cleanDesc = s =>
+  s.split(/[\/|]/)
+    .map(x => x.replace(/\b[a-z0-9]*\d[a-z0-9]{7,}\b/gi, ' ').replace(/^\s*(neft|imps|rtgs|upi)\b[-\s]*/i, '').replace(/[-\s]{2,}/g, ' ').replace(/^[-\s,]+|[-\s,]+$/g, ''))
+    .find(x => /[a-z]{3}/i.test(x) && !/^(upi|neft|imps|rtgs|bil|bpay|onl|mmt|ib|cam|payment.*)$/i.test(x)) ?? s.trim();
+
+// SC's SMS never name the bank; its helpline number (1800 258 6465) is the signature.
+// Which bank sent this? The SMS sender ID (e.g. "AX-HDFCBK") is the reliable signal; the text is the fallback, with UPI IDs
+// removed first so "merchant@icici" in an HDFC message doesn't read as ICICI. Add a line here to support another bank.
+const BANKS = [
+  ['ICICI', /icici/i], ['SC', /stan\s?ch|standard chartered|\bscb|\bsc ?bank|18002586465|\byour a\/c (?:no\.\s*)?x+\d+ is (?:debited|credited) for\b/i],
+  ['HDFC', /hdfc/i], ['SBI', /\bsbi|state bank|cbssbi/i], ['AXIS', /axis ?b/i], ['KOTAK', /kotak/i], ['IDFC', /idfc/i], ['YES', /yes ?b(an)?k/i],
+  ['INDUSIND', /indusind|indusb/i], ['BOB', /bank of baroda|bobtxn|bobsms/i], ['PNB', /\bpnb|punjab national/i], ['CANARA', /canara|canbnk/i],
+  ['UNION', /union bank|unionb/i], ['AU', /\bau ?(small finance|bank)|aubank/i], ['FEDERAL', /federal bank|fedbnk/i], ['IDBI', /idbi/i],
+];
+export const BANK_NAMES = BANKS.map(([b]) => b);
+export const bankOf = (text, from = '') => {
+  const body = String(text).replace(/[\w.-]+@[\w.-]+/g, ' ');
+  for (const src of [from, body]) for (const [b, re] of BANKS) if (src && re.test(src)) return b;
+  return null;
+};
+// SC: "...and credited to a/c XX0053" / "...debited from a/c no. XXXXXXXX1321": the other side's account.
+const CP = /(?:credited to|debited from)\s+a\/c\s*(?:no\.?\s*)?[x*]*(\d{3,6})/i;
+
+export const idOf = t => (t.ref ? `upi:${t.ref}:${t.dir}` : `h:${t.acct}|${t.date}|${t.dir}|${t.amt}`);
+
+export const isNoise = text => SKIP.test(String(text)); // OTPs, collect requests, mandate notices: not transactions
+
+export function parseSms(text, from = '', at = Date.now()) {
+  const s = String(text).replace(/\s+/g, ' ').trim();
+  const amt = s.match(AMT), dr = s.search(DR), cr = s.search(CR), bank = bankOf(s, from);
+  if (SKIP.test(s) || !amt || (dr < 0 && cr < 0) || !bank) return null;
+  const t = {
+    date: parseDate(s) || localDate(at),
+    amt: num(amt[1]),
+    dir: cr < 0 || (dr >= 0 && dr < cr) ? 'dr' : 'cr',
+    acct: `${bank}-${s.match(ACC)?.[1] ?? '?'}`,
+    cp: s.match(CP)?.[1],
+    desc: cleanDesc(DESC.map(re => s.match(re)?.[1]).find(Boolean) ?? (s.match(CP) ? 'A/c ' + s.match(CP)[1] : s.slice(0, 40))),
+    ref: (m => m?.[1] || m?.[2])(s.match(REF)) || undefined,
+    bal: s.match(BAL) ? num(s.match(BAL)[1]) : undefined,
+    raw: s, src: 'sms', at, updatedAt: Date.now(),
+  };
+  if (!t.amt) return null;
+  return { ...t, id: idOf(t) };
+}
+
+export function parseCsv(text) {
+  const rows = [];
+  let row = [], f = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c !== '"') f += c; else if (text[i + 1] === '"') { f += '"'; i++; } else q = false; }
+    else if (c === '"') q = true;
+    else if (c === ',') { row.push(f); f = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(f); rows.push(row); row = []; f = ''; }
+    else f += c;
+  }
+  if (f || row.length) { row.push(f); rows.push(row); }
+  return rows;
+}
+
+// Finds the header row by its Date / Withdrawal / Deposit columns, so ICICI and SC layouts both work.
+// Shared by every statement format. rows: [{ date, amt, dir, raw, bal }], in file order.
+function toTxns(rows, acct) {
+  const batch = Math.random().toString(36).slice(2, 10); // one per imported file
+  if (rows.length > 1 && rows[0].date > rows.at(-1).date) rows = [...rows].reverse(); // make oldest-first
+  const seen = {};
+  return rows.map((r, i) => {
+    const ref = (m => m?.[1] || m?.[2])(r.raw.match(REF)) || undefined;
+    const t = { ...r, acct, desc: cleanDesc(r.raw), ref, cp: r.raw.match(/\b\d{9,18}\b/g)?.find(n => n !== ref), src: 'stmt',
+      at: Date.parse(r.date) + i, batch, updatedAt: Date.now() }; // + i keeps same-day order for running balances
+    const id = idOf(t), n = (seen[id] = (seen[id] || 0) + 1); // identical rows in one file are distinct txns
+    return { ...t, id: n > 1 ? `${id}#${n}` : id };
+  });
+}
+
+// Standard Chartered online banking → Account transactions → download (.txt): fixed width, newest first.
+export function parseScTxt(text) {
+  const no = text.match(/a\/c\s+(\d{6,})/i)?.[1];
+  if (!no) throw new Error('No account number in the SC export header');
+  const rows = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^(\d{2}\/\d{2}\/\d{4})\s+(.*?)[ \t]+INR([ \t]+[\d,]+\.\d{2})[ \t]+([\d,]+\.\d{2})\s*$/);
+    // Deposit and Withdrawal are right-aligned columns: an amount ending early is a deposit.
+    if (m) rows.push({ date: parseDate(m[1]), raw: m[2].trim(), amt: num(m[3]), dir: m[3].length < 38 ? 'cr' : 'dr', bal: num(m[4]) });
+  }
+  // Cross-check direction against the running balance wherever the previous (older) row is known.
+  for (let i = rows.length - 2; i >= 0; i--) {
+    const d = +(rows[i].bal - rows[i + 1].bal).toFixed(2);
+    if (Math.abs(Math.abs(d) - rows[i].amt) < 0.005) rows[i].dir = d > 0 ? 'cr' : 'dr';
+  }
+  return toTxns(rows, 'SC-' + no.slice(-4));
+}
+
+// Any supported statement file. CSV needs the account; the SC export names its own.
+// Any supported text statement. SC's online banking gives the same data as .txt (fixed width) or .csv; both name their account.
+export function parseStatementFile(text, acct) {
+  if (!/account transactions shown/i.test(text)) return parseStatement(text, acct);
+  if (!/^\s*date,transaction,/im.test(text)) return parseScTxt(text);
+  const no = text.match(/a\/c[\s,']+(\d{6,})/i)?.[1]; // "Supervalue Savings a/c,'99912344567,INR,…"
+  return parseStatement(text, acct || (no && 'SC-' + no.slice(-4)));
+}
+export const parseStatement = (text, acct) => parseRows(parseCsv(text.replace(/^﻿/, '')), acct);
+
+// Rows from a CSV or an .xls (see xls.js). The header row is found by its Date / Withdrawal / Deposit columns.
+export function parseRows(rows, acct) {
+  rows = rows.map(r => r.map(c => String(c ?? '').trim()));
+  // the account holder's name ("9999…1321 ( INR )  - JOHN DOE"), so self-transfers can be recognised by name
+  const holder = rows.flat().map(c => c.match(/^\d{6,}\s*\(\s*[a-z]{3}\s*\)\s*-\s*(.+)$/i)?.[1]).find(Boolean)?.trim();
+  if (!acct && rows.slice(0, 8).some(r => r.some(c => /detailed statement/i.test(c)))) { // ICICI: "Account Number | 1032…1321 ( INR ) - NAME"
+    const no = rows.flat().join(' ').match(/account number\s+(\d{6,})/i)?.[1];
+    if (no) acct = 'ICICI-' + no.slice(-4);
+  }
+  const h = rows.findIndex(r => r.some(c => /date/i.test(c)) && r.some(c => /withdraw|debit/i.test(c)) && r.some(c => /deposit|credit/i.test(c)));
+  if (h < 0) throw new Error('No header row with Date / Withdrawal / Deposit columns found');
+  const H = rows[h].map(c => c.toLowerCase()), col = re => H.findIndex(c => re.test(c));
+  const di = [/transaction date|txn date|tran date/, /date/].map(col).find(i => i >= 0);
+  const de = col(/remark|narration|description|particular|details|^transaction$/), wi = col(/withdraw|debit/), ci = col(/deposit|credit/), bi = col(/balance/);
+  if (!acct) throw new Error('Pick the account this statement belongs to');
+  const out = [];
+  for (const r of rows.slice(h + 1)) {
+    const date = parseDate(r[di] || ''), w = num(r[wi]), c = num(r[ci]);
+    if (!date || (!w && !c)) continue; // footers, opening-balance lines
+    out.push({ date, amt: w || c, dir: w ? 'dr' : 'cr', raw: r[de] || '', bal: bi >= 0 ? num(r[bi]) : undefined });
+  }
+  return Object.assign(toTxns(out, acct), { holder });
+}
+
+// Adds unless already present. Same key from another source (SMS vs statement) or same text = same transaction.
+// ponytail: two genuinely identical no-reference txns from one source on one day are kept as id#2, id#3...
+// "ICICI-1321" from a statement and "ICICI-321" from SMS are the same account: use the one you already have.
+// anyBank: a UPI app's alert (e.g. "Dear SBI User, your A/c X4567…") about an account you hold at another bank is that account.
+export function resolveAcct(acct, known, anyBank = false) {
+  const [bank, d] = acct.split('-'), digits = k => k.split('-')[1];
+  const same = k => k !== acct && /^\d{3,}$/.test(digits(k)) && /^\d{3,}$/.test(d) && (d.endsWith(digits(k)) || digits(k).endsWith(d));
+  return known.find(k => k.startsWith(bank + '-') && same(k)) ?? (anyBank && known.filter(same).length === 1 ? known.find(same) : acct);
+}
+
+export function addTxn(txns, t) {
+  // Statement rows without a UPI reference (ICICI's export has none) can't match SMS by id: match by account, direction,
+  // amount and date (±1 day), each SMS claimed by one row only.
+  if (t.src === 'stmt' && !t.ref) {
+    const day = 864e5, c = Object.values(txns).find(o => o.src !== 'stmt' && (!o.stmt || o.stmt === t.id) && o.acct === t.acct && o.dir === t.dir
+      && Math.abs(o.amt - t.amt) < 0.005 && Math.abs(Date.parse(o.date) - Date.parse(t.date)) <= day);
+    if (c) {
+      // the statement's order is the bank's real order: take its position (and balance) so running balances line up
+      Object.assign(c, { stmt: t.id, at: t.at, updatedAt: Date.now() }, t.bal != null ? { bal: t.bal } : {});
+      return false;
+    }
+  }
+  for (let id = t.id, n = 1; ; id = `${t.id}#${++n}`) {
+    const old = txns[id];
+    if (!old) { txns[id] = { ...t, id }; return true; }
+    // ponytail: same date/amount/account in two different files = same transaction; repeats inside one file stay separate
+    const otherFile = t.src === 'stmt' && old.src === 'stmt' && t.batch && old.batch !== t.batch && old.claimedBy !== t.batch;
+    if (old.src !== t.src || old.raw === t.raw || (t.ref && old.ref === t.ref) || otherFile) {
+      if (t.batch) old.claimedBy = t.batch;
+      // Same transaction seen again: keep the original, but take the statement's balance and payee name (SC SMS has neither).
+      if (t.src === 'stmt') Object.assign(old, { at: t.at, updatedAt: Date.now() }, t.bal != null ? { bal: t.bal } : {});
+      if (t.src === 'stmt' && /^A\/c \d+$/.test(old.desc) && t.desc) Object.assign(old, { desc: t.desc, updatedAt: Date.now() });
+      return false;
+    }
+  }
+}
+
+// Rules are [test(t, text), category]. Order: sender regexes > which account a non-UPI credit landed in > merchant rules.
+export function buildRules(s) {
+  const rx = (r, c) => { try { const x = new RegExp(r, 'i'); return r && c ? [[(t, text) => x.test(text), c]] : []; } catch { return []; } };
+  // Salary-style transfers (NEFT/IMPS/RTGS, i.e. not UPI) into the stipend / contract bank.
+  const bank = b => t => !!b && t.dir === 'cr' && String(t.acct).startsWith(b + '-') && !/\bupi\b|cash dep|^cam\/|\bnach\b|dividend|\bint\.?\s?pd\b|interest|refund|reversal|cashback|reject|zerodha|monarch|nsdl|broking/i.test(`${t.desc} ${t.raw || ''}`);
+  return [
+    ...rx(s.selfMatch, 'Transfer').map(r => [...r, 'base']), // your own name as banks print it: money to/from yourself
+    ...rx(s.stipendMatch, 'Income:Stipend'),
+    ...rx(s.contractMatch, 'Income:Contract'),
+    [bank(s.stipendMatch ? '' : s.stipendBank), 'Income:Stipend', 'base'], // guess only while no sender is named
+    [bank(s.contractMatch ? '' : s.contractBank), 'Income:Contract', 'base'],
+    // The SIP: exact SIP amount, from the SIP bank, within 2 days of the SIP day (ICICI shows it only as "BIL*BPAY*…").
+    [t => !!+s.sipAmount && t.dir === 'dr' && String(t.acct).startsWith(s.sipBank + '-') && t.amt === +s.sipAmount && Math.abs(+t.date.slice(8) - s.sipDay) <= 2, 'Invest:MF', 'base'],
+    ...(ownRules(s) + '\n' + BUILTIN_RULES).split('\n').flatMap(l => rx(...l.split('=>').map(x => x.trim()))),
+  ];
+}
+
+// "SWIGGY", "Swiggy Ltd 2" -> "swiggy", "swiggy ltd"; VPAs kept whole. Key for learned categories.
+// Long digit runs (reference numbers) dropped; short ones kept so "A/c 0053" and "A/c 0051" stay different payees.
+export const merchantKey = desc => String(desc ?? '').toLowerCase().replace(/\d{5,}/g, ' ').replace(/[^a-z0-9@.]+/g, ' ').trim();
+// Built-in Indian merchant list: first match wins, so specific lines come first (Instamart is groceries before Swiggy is food).
+export const BUILTIN_RULES = `bse ?star|mf utilit|mirae|ppfas|parag parikh|\\bmf\\b|\\bcams\\b|kfin|mutual fund => Invest:MF
+zerodha|monarch|indian clearing|\\biccl\\b|nse clearing|upstox|groww|angel ?one|\\bdhan\\b => Invest:Stocks
+emergency => Invest:Emergency
+\\bmovies?\\b|netflix|spotify|hotstar|jiocinema|prime ?video|youtube|apple\\.com|google ?play|bookmyshow|\\bpvr\\b|inox|district|steam|playstation|sonyliv|zee5|gaana => Entertainment
+\\bmini ?mart\\b|\\bmart\\b|general store|provision|blinkit|grofers|zepto|instamart|bigbasket|bbnow|dmart|avenue supermarts|jiomart|reliance (fresh|smart|retail)|more retail|spencer|nature.?s basket|grocer|kirana|supermarket|milkbasket|country delight|dunzo => Groceries
+swiggy|zomato|eatsure|almond house|go ?grab|vending|juice|\\bjui\\b|\\btea\\b|tiffin|\\bhotel\\b|bhavan|sweets|snacks|bakers|domino|pizza|mc ?donald|\\bkfc\\b|burger|subway|starbucks|\\bchai|cafe|coffee|restaurant|dhaba|bakery|biryani|haldiram|barbeque|canteen|mess\\b => Food
+irctc|makemytrip|goibibo|cleartrip|yatra|ixigo|redbus|abhibus|indigo|interglobe|air ?india|akasa|spicejet|\\boyo\\b|airbnb|booking\\.com|agoda|zostel => Travel
+uber|\\bola\\b|olacabs|rapido|namma ?yatri|blusmart|metro|dmrc|bmrc|fastag|petrol|fuel|\\bhpcl\\b|\\bbpcl\\b|\\biocl\\b|indian ?oil|parking => Transport
+airtel|\\bjio\\b|vodafone|\\bvi\\b|bsnl|act fibernet|hathway|electricity|bescom|tata ?power|msedcl|\\bbses\\b|tneb|indane|bharat ?gas|broadband|recharge|postpaid|\\bdth\\b|tata ?play|insurance|\\blic\\b => Bills
+udemy|coursera|unacademy|byju|upgrad|college|university|school|tuition|\\bexam|\\bfees?\\b|kindle => Education
+apollo|pharmeasy|\\b1mg\\b|netmeds|medplus|pharmacy|chemist|hospital|clinic|diagnostic|practo|cult\\.?fit|\\bgym\\b => Health
+amazon|flipkart|myntra|ajio|meesho|nykaa|tata ?cliq|croma|reliance digital|decathlon|ikea|lenskart|snapdeal => Shopping
+\\brent\\b|landlord|nobroker|\\bpg\\b|hostel => Rent
+\\bgifts?\\b|ferns ?n ?petals|\\bigp\\b|archies => Gifts`;
+// Settings used to store a full copy of the built-in list; such a copy is ignored so built-in improvements reach you.
+export const ownRules = s => (/swiggy\|zomato/.test(s?.rules || '') ? '' : s?.rules || '');
+
+const TWO_WAY = new Set(['Transfer', 'Lending']);
+// Income:* only for credits; investing goes both ways (funding a trading account / a payout back from it)
+const fits = (c, t) => TWO_WAY.has(c) || c.startsWith('Invest:') || c.startsWith('Income:') === (t.dir === 'cr');
+
+// Order: what you taught it (learned) > rules. Rules see the merchant name + any UPI VPA, never bank boilerplate.
+// What you taught about this payee, also when a bank cut the name short ("RICHARD RO" in ICICI's export = "Richard Roe Junior").
+// Entries are { cat } for shops and services, { friend: true } for people you lend to / split with.
+export function taught(t, learned = {}) {
+  const key = merchantKey(t.desc);
+  let l = learned[key] ?? (key.length >= 8 ? Object.entries(learned).find(([k, v]) => !v.deleted && k.length >= 8 && (k.startsWith(key) || key.startsWith(k)))?.[1] : undefined);
+  if (l?.cat === 'Friends') l = { ...l, friend: true }; // briefly a category; now a property of the payee
+  return l && !l.deleted ? l : null;
+}
+export const isFriend = (t, learned) => !!taught(t, learned)?.friend;
+
+// The bank didn't say who this was: only a bank's name ("YES BANK"), a masked UPI ID ("XX8885@ptyes"), or a bare code
+// ("BIL*BPAY*0012"). Nothing to learn from, so these are asked about one payment at a time.
+export const vague = (d, raw = '') => {
+  const s = String(d ?? '').trim();
+  if (/^a\/c \d+$/i.test(s)) return false; // SC: "paid to a/c XX0053" is a stable payee
+  if (/(?:^|[^\w.])(?!xx)[a-z][\w.-]*@[a-z]+/i.test(raw)) return false; // an unmasked UPI ID names the payee
+  return !s || /^x{2,}/i.test(s) || !/[a-z]{3}/i.test(s) || (!/\s/.test(s) && /\d/.test(s))
+    || /^(?:[a-z.]+\s){0,3}(?:bank|bk)(?:\s(?:ltd|limited))?\.?$/i.test(s) || /^(?:na|n\/a|upi|neft|imps|payment|transfer)$/i.test(s);
+};
+
+export function categorise(t, rules, learned = {}) {
+  const unknown = t.dir === 'cr' ? 'Income:Other' : 'Other';
+  if (vague(t.desc, t.raw)) { for (const [test, c, base] of rules) if (base && fits(c, t) && test(t, '')) return c; return unknown; }
+  const l = taught(t, learned);
+  if (l?.friend) return unknown; // a friend: what it was for is asked per payment
+  if (l && fits(l.cat, t)) return l.cat;
+  // payee name + UPI ID only: never bank boilerplate, never your own UPI note ("movie" says why you paid, not whom)
+  const text = `${t.desc} ${(t.raw || '').match(/[\w.-]+@[a-z]+/gi)?.join(' ') ?? ''}`;
+  for (const [test, c] of rules) if (fits(c, t) && test(t, text)) return c;
+  return t.dir === 'cr' ? 'Income:Other' : 'Other';
+}

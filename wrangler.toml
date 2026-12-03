@@ -1,0 +1,14 @@
+name = "finance-manager"
+main = "worker/worker.js"
+compatibility_date = "2025-11-01"
+assets = { directory = "web" }
+
+[[d1_databases]]
+binding = "DB"
+database_name = "finance"
+database_id = "set-by-npm-run-setup" # npm run setup writes your real id into wrangler.local.toml
+
+[triggers]
+crons = ["30 3 * * *"] # 09:00 IST daily: SIP top-up check
+
+# [vars] npm run setup adds a one-time SETUP_CODE here in wrangler.local.toml
