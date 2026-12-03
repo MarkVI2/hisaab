@@ -113,9 +113,62 @@ const greet = () => { const h = new Date().getHours(); return h < 5 ? 'Up late?'
 
 async function api(path, opt = {}) {
   const r = await fetch('/api' + path, { ...opt, headers: { authorization: 'Bearer ' + S.authToken, 'content-type': 'application/json' } });
+  if (r.status === 429) throw new Error(tooMany((await r.json().catch(() => ({}))).until));
   if (!r.ok && r.status !== 409) throw new Error(r.status === 401 ? 'Wrong passphrase' : r.status === 403 ? 'Wrong setup code' : `${path} ${r.status}`);
   return r;
 }
+
+// ---- wrong tries + recovery phrase ----
+// 3 wrong passphrases on this device, then it waits 15 min (doubling each round, at most a day): the same rule the server
+// keeps per network. The recovery phrase isn't held back by this device's count (154 random bits can't be guessed).
+const TRIES = 3, waitAfter = n => (n % TRIES ? 0 : Date.now() + Math.min(864e5, 15 * 60e3 * 2 ** (n / TRIES - 1)));
+const hhmm = ms => new Date(ms).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+const tooMany = (until = Date.now() + 15 * 60e3) => `Too many wrong tries. Try again after ${hhmm(until)}, or use your recovery phrase.`;
+async function wrongTry() {
+  const n = ((await kv.get('tries'))?.n || 0) + 1, until = waitAfter(n), left = TRIES - (n % TRIES);
+  await kv.set('tries', { n, until });
+  return new Error(until ? tooMany(until) : `Wrong passphrase · ${left} ${left === 1 ? 'try' : 'tries'} left`);
+}
+// 14 BIP-39 words = 154 random bits. 65536 is a multiple of 2048, so n % 2048 has no bias.
+const newPhrase = async () => { const { WORDS } = await import('./words.js'); return Array.from(crypto.getRandomValues(new Uint16Array(14)), n => WORDS[n % 2048]); };
+async function makePhrase() {
+  if (!S.bits) throw new Error('Tap Lock now, unlock with your passphrase, then create the recovery phrase.');
+  const words = await newPhrase(), rk = await C.lockKeys(words.join(' '), 'recovery');
+  await api('/recovery', { method: 'PUT', body: JSON.stringify({ hash: await C.sha256(rk.token), wrap: await rk.wrap(S.bits) }) });
+  change(doc => (doc.settings = { ...doc.settings, recoveryAt: Date.now(), updatedAt: Date.now() }));
+  S.sheet = { mode: 'html', html: `<p class="q" style="margin-top:0">Your recovery phrase</p>
+    <p class="mute">Write these 14 words on paper, in this order, and keep it somewhere safe. If you forget your passphrase, they let you set a new one.
+    Anyone who has them can open your data, and they are not shown again. A new phrase replaces this one.</p>
+    <ol class="phrase">${words.map(w => `<li>${w}</li>`).join('')}</ol>
+    <button class="btn" data-act="sheetclose" style="width:100%">I've written them down</button>` };
+  renderSheet();
+}
+// Forgot the passphrase: the phrase opens the server's wrapped copy of the vault bits; a new passphrase then wraps them too.
+// The vault key itself doesn't change, so other devices and Face ID / Touch ID keep working.
+async function recover(phrase, pass, confirm) {
+  const { WORDS } = await import('./words.js'), words = String(phrase || '').toLowerCase().match(/[a-z]+/g) || [];
+  if (words.length !== 14 || !words.every(w => WORDS.includes(w))) throw new Error('Enter the 14 words of your recovery phrase, in order');
+  if (pass.length < 12) throw new Error('Use at least 12 characters, e.g. four random words');
+  if (pass !== confirm) throw new Error('Passphrases differ');
+  status('Checking…');
+  const rk = await C.lockKeys(words.join(' '), 'recovery');
+  const r = await fetch('/api/recover', { method: 'POST', body: JSON.stringify({ token: rk.token }) }), j = await r.json().catch(() => ({}));
+  if (r.status === 429) throw new Error(`Too many wrong tries. Try again after ${hhmm(j.until)}.`);
+  if (r.status === 404) throw new Error('This vault has no recovery phrase.');
+  if (!r.ok) throw new Error(`That isn't your recovery phrase · ${j.left} ${j.left === 1 ? 'try' : 'tries'} left`);
+  const bits = await rk.unwrap(j.wrap), k = await C.keysFromBits(bits), salt = C.randB64(16);
+  const pk = await C.lockKeys(await C.pbkdf2(pass, salt), 'pass'), wrap = await pk.wrap(bits);
+  const put = await fetch('/api/passphrase', { method: 'PUT', headers: { authorization: 'Bearer ' + k.authToken }, body: JSON.stringify({ salt, hash: await C.sha256(pk.token), wrap }) });
+  if (!put.ok) throw new Error(`Could not save the new passphrase (${put.status})`);
+  await enter(k, salt, wrap);
+  status('New passphrase set. Use it from now on, on every device.');
+}
+const recoverForm = () => `<div class="lock"><div class="badge">${ic('shield')}</div><div class="hello">Recover your vault<small class="mute">Your 14-word recovery phrase, then a new passphrase</small></div>
+  <form class="card" data-form="recover"><label>Recovery phrase<textarea name="phrase" rows="4" autocapitalize="off" autocorrect="off" spellcheck="false" required></textarea></label>
+  <label>New passphrase<input name="pass" type="password" autocomplete="new-password" required></label>
+  <label>Confirm<input name="confirm" type="password" autocomplete="new-password" required></label>
+  <button class="btn" style="width:100%">Set new passphrase</button></form>
+  <button type="button" class="link" data-act="relock" style="width:100%;justify-content:center">Back</button></div>`;
 const saveLocal = async () => kv.set('vault', { ver: S.ver, dirty: S.dirty, blob: await C.encrypt(S.encKey, S.doc) });
 
 function change(fn) {
@@ -655,9 +708,12 @@ const views = {
         : S.bio?.wrapped ? `<p class="mute">Unlock with ${bioName()} instead of your passphrase on this device. Your key stays encrypted until ${bioName()} succeeds.</p><button class="btn" data-act="biooff" style="width:100%">Turn off</button>`
         : `<p class="mute">Unlock this device with ${bioName()} instead of typing your passphrase. Your passphrase still works.${S.bits ? '' : ' Needs one passphrase unlock first: tap Lock now above, then unlock with your passphrase.'}</p>
           <button class="btn" data-act="bio" style="width:100%">${S.bio ? 'Finish' : 'Turn on'}</button>`)
+      + row('file', 'Recovery phrase', s.recoveryAt ? 'On' : 'Not set', `<p class="mute">14 words that let you set a new passphrase if you forget yours. Write them on paper and keep it safe:
+        anyone who has them can open your data. A new phrase replaces the old one.${S.bits ? '' : ' Needs one passphrase unlock first: tap Lock now above, then unlock with your passphrase.'}</p>
+        <button class="btn" data-act="phrase" style="width:100%">${s.recoveryAt ? 'Make a new phrase' : 'Create recovery phrase'}</button>`, !s.recoveryAt)
       + row('x', 'Forget this device', '', `<p class="mute">Removes everything from this device, ${bioName()} unlock included. Your data stays synced; you'll need your passphrase here again.</p>
         <button class="btn" data-act="forget" style="width:100%;background:var(--bad)">Forget this device</button>`),
-      'Forgetting the passphrase means nobody, including me, can recover the data.')
+      'Without your passphrase or your recovery phrase, nobody, including me, can recover the data.')
     + '<div style="height:24px"></div>';
   },
 };
@@ -776,6 +832,9 @@ document.addEventListener('click', async e => {
   else if (d.act === 'lockmins') { S.lockMins = +d.mins; await kv.set('lockMins', S.lockMins); render(); }
   else if (d.act === 'bio') bioSetup().catch(err => status(err.name === 'NotAllowedError' ? 'Cancelled' : err.message));
   else if (d.act === 'biooff') { await kv.set('bio', (S.bio = null)); render(); status('Turned off. You can also delete the "Hisaab" passkey in the Passwords app.'); }
+  else if (d.act === 'phrase') makePhrase().catch(err => status(err.message));
+  else if (d.act === 'recoverform') { app.innerHTML = recoverForm(); status(''); }
+  else if (d.act === 'relock') location.reload();
   else if (d.act === 'biounlock') bioUnlock().catch(err => status(err.name === 'NotAllowedError' ? 'Cancelled. Use your passphrase.' : err.message));
   else if (d.act === 'backup') {
     const { salt } = await (await fetch('/api/salt')).json();
@@ -803,6 +862,7 @@ document.addEventListener('submit', async e => {
   const form = e.target, v = Object.fromEntries(new FormData(form)), now = Date.now();
   try {
     if (form.dataset.form === 'unlock') return await unlock(v.pass, v.confirm, v.code);
+    if (form.dataset.form === 'recover') return await recover(v.phrase, v.pass, v.confirm);
     if (form.dataset.form === 'search') return document.activeElement?.blur(); // "Search" on the keyboard just closes it
     form.querySelector(':focus')?.blur(); // let change() re-render
     if (form.dataset.form === 'add') {
@@ -872,10 +932,21 @@ function saveSettings(v, extra = {}) {
 
 // ---- unlock / first-run ----
 async function unlock(pass, confirm, setupCode) {
+  const t = await kv.get('tries');
+  if (t?.until > Date.now()) throw new Error(tooMany(t.until));
   status('Deriving key…'); // PBKDF2 600k: ~0.5–1 s, only on unlock
   const local = await kv.get('vault'), knownSalt = local && (await kv.get('salt'));
-  const r = knownSalt ? null : await fetch('/api/salt');
-  if (r?.status === 404) {
+  if (knownSalt) { // this device's encrypted copy: works offline, and a wrong passphrase fails to open it
+    const wrap = await kv.get('passWrap'), kek = await C.pbkdf2(pass, knownSalt);
+    const bits = wrap ? await (await C.lockKeys(kek, 'pass')).unwrap(wrap).catch(() => null) : kek;
+    const k = bits && (await C.keysFromBits(bits)), doc = k && (await C.decrypt(k.encKey, local.blob).catch(() => null));
+    if (doc) return enter(k, knownSalt, wrap, doc);
+    // wrong, or a new passphrase was set on another device (it has a new salt): only the server can tell
+    const now = navigator.onLine && (await fetch('/api/salt').then(r => r.json()).catch(() => null));
+    if (!now?.salt || now.salt === knownSalt) throw await wrongTry();
+  }
+  const r = await fetch('/api/salt');
+  if (r.status === 404) {
     if (pass.length < 12) throw new Error('Use at least 12 characters, e.g. four random words');
     if (pass !== confirm) throw new Error('Passphrases differ');
     const salt = C.randB64(16), keys = await C.newInboxKeys(), token = C.randB64(24);
@@ -884,20 +955,42 @@ async function unlock(pass, confirm, setupCode) {
     await api('/init', { method: 'POST', body: JSON.stringify({ setupCode, salt, authHash: await C.sha256(S.authToken), inboxHash: await C.sha256(token), pubkey: keys.pub, blob: await C.encrypt(S.encKey, S.doc) }) });
     S.ver = 1;
     await kv.set('salt', salt);
-  } else if (local) { // this device's encrypted copy: works offline, and a wrong passphrase fails to open it
-    const salt = knownSalt || (await r.json()).salt; // devices set up before the salt was kept locally ask the server once
-    const k = await C.deriveKeys(pass, salt);
-    S.doc = await C.decrypt(k.encKey, local.blob).catch(() => { throw new Error('Wrong passphrase'); });
-    Object.assign(S, k, { ver: local.ver, dirty: local.dirty });
-    await kv.set('salt', salt);
-  } else {
-    const salt = (await r.json()).salt;
-    Object.assign(S, await C.deriveKeys(pass, salt));
-    const v = await (await api('/vault')).json();
-    S.doc = await C.decrypt(S.encKey, v.blob);
-    S.ver = v.ver;
-    await kv.set('salt', salt);
+    await finish();
+    return makePhrase().catch(e => status(e.message)); // shown once, straight away
   }
+  const { salt, wrapped } = await r.json(), kek = await C.pbkdf2(pass, salt);
+  let bits = kek, wrap = null;
+  if (wrapped) { // a passphrase set with the recovery phrase: the server gives the wrapped vault bits for the right one only
+    const pk = await C.lockKeys(kek, 'pass'), u = await fetch('/api/unlock', { method: 'POST', body: JSON.stringify({ token: pk.token }) });
+    if (u.status === 429) throw new Error(tooMany((await u.json()).until));
+    if (!u.ok) throw await wrongTry();
+    bits = await pk.unwrap((wrap = (await u.json()).wrap));
+  }
+  await enter(await C.keysFromBits(bits), salt, wrap);
+}
+
+// Unlocked with k (from the passphrase or the recovery phrase); doc when this device's copy is already open.
+// Nothing is kept in S until the key has proved right, so a wrong guess never syncs with a wrong token.
+async function enter(k, salt, wrap, doc) {
+  const local = await kv.get('vault');
+  if (local) {
+    doc ??= await C.decrypt(k.encKey, local.blob).catch(() => null);
+    if (!doc) throw await wrongTry();
+    Object.assign(S, { ver: local.ver, dirty: local.dirty });
+  } else {
+    const r = await fetch('/api/vault', { headers: { authorization: 'Bearer ' + k.authToken } });
+    if (r.status === 429) throw new Error(tooMany((await r.json()).until));
+    if (r.status === 401) throw await wrongTry();
+    if (!r.ok) throw new Error(`/vault ${r.status}`);
+    const v = await r.json();
+    doc = await C.decrypt(k.encKey, v.blob);
+    S.ver = v.ver;
+  }
+  Object.assign(S, k, { doc });
+  await kv.set('salt', salt); await kv.set('passWrap', wrap ?? null); await kv.set('tries', null);
+  await finish();
+}
+async function finish() {
   S.doc.settings = withDefaults(S.doc.settings);
   await kv.set('keys', { encKey: S.encKey, authToken: S.authToken, noticeToken: S.noticeToken });
   lastSeen = Date.now(); await kv.set('active', lastSeen);
@@ -960,7 +1053,10 @@ async function boot() {
     ${needCode ? '<label>Setup code <span style="font-weight:400">(printed by npm run setup)</span><input name="code" autocomplete="off" autocapitalize="off" required></label>' : ''}
     <label>Passphrase<input name="pass" type="password" autocomplete="${first ? 'new' : 'current'}-password" required${bio ? '' : ' autofocus'}></label>
     ${first ? '<label>Confirm<input name="confirm" type="password" autocomplete="new-password" required></label><p class="mute" style="margin-top:10px">Everything is encrypted on this device before upload. The passphrase cannot be reset, so write it down.</p>' : ''}
-    <button class="btn" style="width:100%">${first ? 'Create my vault' : 'Unlock'}</button></form></div>`;
+    <button class="btn" style="width:100%">${first ? 'Create my vault' : 'Unlock'}</button></form>
+    ${first ? '' : '<button type="button" class="link" data-act="recoverform" style="width:100%;justify-content:center">Forgot your passphrase?</button>'}</div>`;
+  const t = await kv.get('tries').catch(() => null);
+  if (t?.until > Date.now()) status(tooMany(t.until));
 }
 
 addEventListener('online', sync);

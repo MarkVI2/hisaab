@@ -19,9 +19,16 @@ export const knownHash = async (salt, key) => (await sha256(salt + '|' + key)).s
 
 // Passphrase -> { encKey (never leaves device), authToken (server stores only its hash), bits (kept in memory only,
 // to wrap for Face ID / biometric unlock) }
-export async function deriveKeys(passphrase, salt) {
-  const base = await S.importKey('raw', te.encode(passphrase), 'PBKDF2', false, ['deriveBits']);
-  return keysFromBits(new Uint8Array(await S.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: unb64(salt), iterations: 600_000 }, base, 256)));
+export const pbkdf2 = async (passphrase, salt) => new Uint8Array(await S.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: unb64(salt), iterations: 600_000 },
+  await S.importKey('raw', te.encode(passphrase), 'PBKDF2', false, ['deriveBits']), 256));
+export const deriveKeys = async (passphrase, salt) => keysFromBits(await pbkdf2(passphrase, salt));
+
+// A second secret that opens the same vault bits: the recovery phrase, or a passphrase set after recovering. The server keeps
+// the bits wrapped (AES-GCM) and gives the wrapped copy only to someone who shows `token`, so guesses can't be checked offline.
+export async function lockKeys(secret, name) {
+  const hk = await S.importKey('raw', typeof secret === 'string' ? te.encode(secret) : secret, 'HKDF', false, ['deriveKey', 'deriveBits']);
+  const key = await S.deriveKey(hkdf(name + '-wrap'), hk, AES, false, ['encrypt', 'decrypt']);
+  return { token: b64(await S.deriveBits(hkdf(name + '-auth'), hk, 256)), wrap: bits => aes(key, bits), unwrap: async w => new Uint8Array(await unaes(key, w)) };
 }
 export async function keysFromBits(bits) {
   const hk = await S.importKey('raw', bits, 'HKDF', false, ['deriveKey', 'deriveBits']);

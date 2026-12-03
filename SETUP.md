@@ -82,8 +82,15 @@ If you get the message "needs a workers.dev subdomain", do step 2.3. Then run `n
 2. Type the **setup code**.
 3. Type a **passphrase** two times. Use 12 characters or more. Four random words are a good passphrase.
 4. Tap **Create my vault**.
+5. The app shows your **recovery phrase**: 14 words. Write them on paper, in order. Keep the paper in a safe place. Then tap **I've written them down**.
 
-> **Warning:** Nobody can reset your passphrase. If you forget it, you lose your data. Write it down and keep it in a safe place, for example a password manager.
+If you forget your passphrase, tap **Forgot your passphrase?** on the unlock screen. Type the 14 words and a new passphrase.
+
+After 3 wrong passphrases, you must wait 15 minutes. The recovery phrase still works during the wait.
+
+> **Warning:** Anyone with your recovery phrase can open your data. Do not photograph it or keep it on the same device. If you lose both your passphrase and your recovery phrase, you lose your data.
+
+If your vault is older than the recovery phrase, make one now: unlock with your passphrase, then go to **Settings → Data & security → Recovery phrase**.
 
 ## 5. Install the app on your devices
 

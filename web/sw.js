@@ -24,8 +24,9 @@ const noticeToken = () => new Promise(res => {
 self.addEventListener('push', e => e.waitUntil((async () => {
   let n = { title: 'Hisaab', body: 'Something needs your attention. Tap to open.', tab: 'today', tag: 'fm' };
   try {
-    const r = await fetch('/api/notice', { headers: { authorization: 'Bearer ' + (await noticeToken()) } });
-    if (r.ok) n = await r.json(); // a refused token keeps the generic text (never a notification titled "undefined")
+    const token = await noticeToken(); // none: don't ask (a wrong token would use up a try for this network)
+    const r = token && (await fetch('/api/notice', { headers: { authorization: 'Bearer ' + token } }));
+    if (r?.ok) n = await r.json(); // a refused token keeps the generic text (never a notification titled "undefined")
   } catch {}
   // renotify: a repeat with the same tag (second test, another unsorted payment) must alert again, not silently replace.
   await self.registration.showNotification(n.title, { body: n.body, icon: 'icon.png', tag: n.tag, renotify: true, data: { tab: n.tab } });

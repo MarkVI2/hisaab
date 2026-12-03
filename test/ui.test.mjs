@@ -487,3 +487,46 @@ test('every screen renders without undefined / NaN', async () => {
   for (const v of Object.keys(views)) assert.doesNotMatch(views[v](), /undefined|NaN|\[object/, v);
   await settle();
 });
+
+test('3 wrong passphrases lock this device; the 14-word recovery phrase sets a new passphrase that every device then uses', async () => {
+  const { default: worker } = await import('../worker/worker.js');
+  const { d1 } = await import('./d1.mjs');
+  const env = { DB: d1(), SETUP_CODE: 'code-1' }, real = globalThis.fetch;
+  globalThis.fetch = (url, opt = {}) => worker.fetch(new Request('https://finance.test' + url, opt), env, { waitUntil() {} });
+  const reset = () => { Object.assign(S, { encKey: null, authToken: null, noticeToken: null, doc: null, bits: null, sheet: null }); nodes['#status'].textContent = ''; };
+  const unlock = pass => submit('unlock', { pass, confirm: pass, code: 'code-1' });
+  try {
+    idb.clear(); reset();
+    await unlock('first passphrase 2026'); await settle();
+    const words = [...sheet().matchAll(/<li>([a-z]+)<\/li>/g)].map(m => m[1]);
+    assert.equal(words.length, 14, 'a new vault shows its recovery phrase straight away');
+    assert.ok(S.doc.settings.recoveryAt);
+    const otherDevice = new Map(idb); // a second device's copy, made before the passphrase changes
+
+    await tap({ act: 'lock' }); await settle(); reset();
+    await unlock('wrong guess one'); assert.match(nodes['#status'].textContent, /Wrong passphrase · 2 tries left/);
+    await unlock('wrong guess two'); assert.match(nodes['#status'].textContent, /1 try left/);
+    await unlock('wrong guess three'); assert.match(nodes['#status'].textContent, /Too many wrong tries/);
+    await unlock('first passphrase 2026');
+    assert.match(nodes['#status'].textContent, /Too many wrong tries/, 'even the right passphrase waits');
+    assert.equal(S.encKey, null);
+
+    await tap({ act: 'recoverform' });
+    assert.ok(nodes['#app'].innerHTML.includes('data-form="recover"'));
+    await submit('recover', { phrase: words.slice(0, 13).join(' ') + ' zoo', pass: 'brand new passphrase', confirm: 'brand new passphrase' });
+    assert.match(nodes['#status'].textContent, /isn't your recovery phrase/);
+    await submit('recover', { phrase: words.join('  ').toUpperCase(), pass: 'brand new passphrase', confirm: 'brand new passphrase' });
+    assert.match(nodes['#status'].textContent, /New passphrase set/);
+    assert.ok(S.doc && S.encKey && !idb.get('tries'), 'in, and the wrong-try count is cleared');
+
+    idb.clear(); reset(); // a new device
+    await unlock('first passphrase 2026'); assert.match(nodes['#status'].textContent, /Wrong passphrase/, 'the old passphrase no longer works');
+    await unlock('brand new passphrase'); assert.ok(S.doc?.settings, 'the new one opens the same vault');
+
+    idb.clear(); for (const [k, v] of otherDevice) idb.set(k, v); reset(); // the second device still has the old salt
+    navigator.onLine = true;
+    await unlock('brand new passphrase'); await settle();
+    assert.ok(S.doc?.settings, 'it asks the server, then opens its own copy (the vault key never changed)');
+    assert.equal(idb.get('tries'), null);
+  } finally { globalThis.fetch = real; navigator.onLine = false; }
+});

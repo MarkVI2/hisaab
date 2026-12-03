@@ -29,6 +29,25 @@ const vapid = db => lazy(db, 'vapid', async () => {
   const k = await crypto.subtle.generateKey(ECDSA, true, ['sign', 'verify']);
   return { priv: await crypto.subtle.exportKey('jwk', k.privateKey), pub: b64u(await crypto.subtle.exportKey('raw', k.publicKey)) };
 });
+// Wrong passphrase / recovery tokens: 3 per network address, then that address waits 15 min (doubling each round, at most
+// a day). While it waits even the right token is refused, so a guesser learns nothing. Counted per address (IPv6: per /64),
+// so a stranger can't lock your own devices out from their network.
+// ponytail: one kv row per address that ever guessed wrong; prune them in scheduled() if that table ever grows large.
+const TRIES = 3;
+async function guard(db, req, kind, ok) {
+  const ip = req.headers.get('cf-connecting-ip') || 'local', k = `fail:${kind}:${ip.includes(':') ? ip.split(':').slice(0, 4).join(':') : ip}`;
+  const f = await kvGet(db, k);
+  if (f?.until > Date.now()) return json({ error: 'too many tries', until: f.until }, 429);
+  if (ok) { if (f) await db.prepare('DELETE FROM kv WHERE k = ?').bind(k).run(); return null; }
+  const n = (f?.n || 0) + 1, until = n % TRIES ? 0 : Date.now() + Math.min(864e5, 15 * 60e3 * 2 ** (n / TRIES - 1));
+  await kvSet(db, k, { n, until });
+  return until ? json({ error: 'too many tries', until }, 429) : json({ error: 'unauthorised', left: TRIES - (n % TRIES) }, 401);
+}
+const isWrap = w => typeof w?.iv === 'string' && typeof w?.ct === 'string' && w.iv.length < 40 && w.ct.length < 200;
+// Browsers' push services only: the Worker never posts to an address someone made up.
+const PUSH_HOSTS = /(?:^|\.)(?:push\.apple\.com|fcm\.googleapis\.com|push\.services\.mozilla\.com|notify\.windows\.com)$/;
+const pushOk = e => URL.canParse(e) && new URL(e).protocol === 'https:' && PUSH_HOSTS.test(new URL(e).hostname);
+
 const salt = db => lazy(db, 'salt', () => b64(crypto.getRandomValues(new Uint8Array(16))));
 
 // Web Push with VAPID (RFC 8292), no payload: nothing for Apple/Google's push relay to read.
@@ -103,7 +122,18 @@ export default {
     const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
     const hash = token ? await sha256(token) : null;
 
-    if (p === '/api/salt') return row ? json({ salt: row.salt }) : json({ error: 'not initialised', setup: !!env.SETUP_CODE }, 404);
+    // After a recovery the passphrase opens a wrapped copy of the vault bits (kv "pass"), with its own salt.
+    if (p === '/api/salt') {
+      if (!row) return json({ error: 'not initialised', setup: !!env.SETUP_CODE }, 404);
+      const pass = await kvGet(db, 'pass');
+      return json({ salt: pass?.salt ?? row.salt, wrapped: !!pass });
+    }
+    if ((p === '/api/unlock' || p === '/api/recover') && m === 'POST') {
+      const lock = row && (await kvGet(db, p === '/api/unlock' ? 'pass' : 'rec'));
+      if (!lock) return bad(404, p === '/api/unlock' ? 'no wrapped passphrase' : 'no recovery phrase was set up');
+      const g = await guard(db, req, p === '/api/unlock' ? 'pass' : 'rec', (await sha256(String((await req.json())?.token))) === lock.hash);
+      return g || json({ wrap: lock.wrap });
+    }
 
     // One-time setup. npm run setup sets a SETUP_CODE, so only the person who deployed can create the vault.
     // No code on the server (deployed some other way) = nobody can, except on localhost for development.
@@ -151,12 +181,30 @@ export default {
 
     // The notice token (all a locked device keeps) opens the generic notification text and nothing else.
     if (p === '/api/notice' && m === 'GET') {
-      if (!row || !hash || (hash !== row.auth_hash && hash !== (await kvGet(db, 'noticeHash')))) return bad(401, 'unauthorised');
+      if (!row || !hash) return bad(401, 'unauthorised');
+      const g = await guard(db, req, 'pass', hash === row.auth_hash || hash === (await kvGet(db, 'noticeHash')));
+      if (g) return g;
       const n = (await kvGet(db, 'notice')) || { kind: 'test', n: 1 };
       return json(NOTICES[n.kind](n.n));
     }
 
-    if (!row || hash !== row.auth_hash) return bad(401, 'unauthorised');
+    if (!row || !hash) return bad(401, 'unauthorised');
+    const g = await guard(db, req, 'pass', hash === row.auth_hash);
+    if (g) return g;
+
+    // Recovery phrase (Settings) and the new passphrase chosen with it: each stores the vault bits wrapped by its own secret.
+    if (p === '/api/recovery' && m === 'PUT') {
+      const b = await req.json();
+      if (typeof b?.hash !== 'string' || b.hash.length !== 44 || !isWrap(b.wrap)) return bad(400, 'bad recovery phrase');
+      await kvSet(db, 'rec', { hash: b.hash, wrap: { iv: b.wrap.iv, ct: b.wrap.ct } });
+      return json({ ok: true });
+    }
+    if (p === '/api/passphrase' && m === 'PUT') {
+      const b = await req.json();
+      if (typeof b?.hash !== 'string' || b.hash.length !== 44 || typeof b.salt !== 'string' || b.salt.length !== 24 || !isWrap(b.wrap)) return bad(400, 'bad passphrase');
+      await kvSet(db, 'pass', { salt: b.salt, hash: b.hash, wrap: { iv: b.wrap.iv, ct: b.wrap.ct } });
+      return json({ ok: true });
+    }
 
     if (p === '/api/kite/start' && m === 'POST') {
       if (!env.KITE_API_KEY || !env.KITE_API_SECRET) return bad(400, "Kite isn't set up on this server yet (README → Zerodha Kite).");
@@ -195,7 +243,7 @@ export default {
     if (p === '/api/config') return json({ vapid: (await vapid(db)).pub, salt: await salt(db) });
     if (p === '/api/push' && m === 'POST') {
       const sub = await req.json();
-      if (!/^https:\/\//.test(sub?.endpoint || '') && url.hostname !== 'localhost') return bad(400, 'bad subscription'); // http only for local dev
+      if (!pushOk(sub?.endpoint) && url.hostname !== 'localhost') return bad(400, 'bad subscription'); // any address only for local dev
       await db.prepare('INSERT OR REPLACE INTO push (endpoint, sub) VALUES (?, ?)').bind(sub.endpoint, JSON.stringify(sub)).run();
       await kvSet(db, 'origin', url.origin); // VAPID "sub" claim
       return json({ ok: true });

@@ -2,25 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import { d1 } from './d1.mjs';
 import * as C from '../web/crypto.js';
 
 const { default: worker } = await import('../worker/worker.js');
-
-function d1() {
-  const db = new DatabaseSync(':memory:');
-  db.exec(readFileSync(new URL('../worker/schema.sql', import.meta.url), 'utf8'));
-  let writes = 0;
-  const prepare = sql => {
-    let args = [];
-    const st = { bind: (...a) => ((args = a), st),
-      first: async () => db.prepare(sql).get(...args) ?? null,
-      all: async () => ({ results: db.prepare(sql).all(...args) }),
-      run: async () => { writes++; return { meta: { changes: Number(db.prepare(sql).run(...args).changes) } }; } };
-    return st;
-  };
-  return { prepare, get writes() { return writes; } };
-}
 
 async function server(env = {}) {
   const DB = d1(), pending = [];
@@ -93,7 +78,56 @@ test('a locked device\'s notice token reads the notification text and nothing el
   assert.equal((await call('/api/notice', { token: auth })).status, 200);
   assert.equal((await call('/api/notice')).status, 401, 'no token');
   for (const [path, method] of [['/api/vault', 'GET'], ['/api/vault', 'PUT'], ['/api/inbox', 'GET'], ['/api/inbox', 'DELETE'], ['/api/inbox/token', 'PUT'], ['/api/notice', 'PUT'], ['/api/kite/result', 'DELETE']])
-    assert.equal((await call(path, { method, token: 'notice-token', body: method === 'GET' ? undefined : '{}' })).status, 401, `${method} ${path}`);
+    assert.ok([401, 429].includes((await call(path, { method, token: 'notice-token', body: method === 'GET' ? undefined : '{}' })).status), `${method} ${path}`); // 429 once the 3 tries are used
+});
+
+test('3 wrong passphrase tokens lock that network out (even the right token, so guesses learn nothing); other networks are unaffected', async () => {
+  const { call, auth } = await server();
+  const from = ip => ({ 'cf-connecting-ip': ip });
+  assert.deepEqual(await (await call('/api/vault', { token: 'guess1', headers: from('203.0.113.9') })).json(), { error: 'unauthorised', left: 2 });
+  assert.equal((await call('/api/vault', { token: 'guess2', headers: from('203.0.113.9') })).status, 401);
+  assert.equal((await call('/api/vault', { token: 'guess3', headers: from('203.0.113.9') })).status, 429);
+  assert.equal((await call('/api/vault', { token: auth, headers: from('203.0.113.9') })).status, 429, 'locked out: the right token is refused too');
+  assert.equal((await call('/api/vault', { token: auth, headers: from('198.51.100.7') })).status, 200, 'your own network still works');
+  assert.equal((await call('/api/vault', { headers: from('203.0.113.9') })).status, 401, 'no token is not a guess');
+  const now = Date.now;
+  Date.now = () => now() + 16 * 60e3;
+  try {
+    assert.equal((await call('/api/vault', { token: auth, headers: from('203.0.113.9') })).status, 200, 'after 15 minutes');
+    for (const g of ['a', 'b']) await call('/api/vault', { token: g, headers: from('203.0.113.9') });
+    const r = await (await call('/api/vault', { token: 'c', headers: from('203.0.113.9') })).json();
+    assert.ok(r.until - Date.now() > 14 * 60e3, 'a right answer starts the count again');
+  } finally { Date.now = now; }
+  for (const g of ['a', 'b', 'c']) await call('/api/vault', { token: g, headers: from('2001:db8:1:2:aaaa::1') });
+  assert.equal((await call('/api/vault', { token: auth, headers: from('2001:db8:1:2:bbbb::2') })).status, 429, 'IPv6: the whole /64 is one address');
+});
+
+test('recovery phrase: its own 3 tries; with it a new passphrase is set, and that opens the same vault bits', async () => {
+  const { call, auth } = await server();
+  const bits = crypto.getRandomValues(new Uint8Array(32)), rk = await C.lockKeys('abandon '.repeat(13) + 'zoo', 'recovery');
+  assert.equal((await call('/api/recover', { method: 'POST', body: JSON.stringify({ token: rk.token }) })).status, 404, 'none set up yet');
+  assert.equal((await call('/api/recovery', { method: 'PUT', token: 'nope', headers: { 'cf-connecting-ip': '192.0.2.1' }, body: JSON.stringify({ hash: await C.sha256(rk.token), wrap: await rk.wrap(bits) }) })).status, 401, 'only the passphrase token sets it');
+  assert.equal((await call('/api/recovery', { method: 'PUT', token: auth, body: JSON.stringify({ hash: await C.sha256(rk.token), wrap: await rk.wrap(bits) }) })).status, 200);
+  for (const t of ['x', 'y']) assert.equal((await call('/api/recover', { method: 'POST', body: JSON.stringify({ token: t }) })).status, 401);
+  assert.equal((await call('/api/recover', { method: 'POST', body: JSON.stringify({ token: 'z' }) })).status, 429);
+  assert.equal((await call('/api/vault', { token: auth })).status, 200, 'recovery guesses do not use up passphrase tries');
+  const r = await call('/api/recover', { method: 'POST', headers: { 'cf-connecting-ip': '192.0.2.2' }, body: JSON.stringify({ token: rk.token }) });
+  assert.deepEqual(await rk.unwrap((await r.json()).wrap), bits);
+
+  const salt = C.randB64(16), pk = await C.lockKeys(await C.pbkdf2('brand new passphrase', salt), 'pass');
+  assert.equal((await call('/api/passphrase', { method: 'PUT', token: auth, body: JSON.stringify({ salt, hash: await C.sha256(pk.token), wrap: await pk.wrap(bits) }) })).status, 200);
+  assert.deepEqual(await (await call('/api/salt')).json(), { salt, wrapped: true });
+  const u = await call('/api/unlock', { method: 'POST', body: JSON.stringify({ token: pk.token }) });
+  assert.deepEqual(await pk.unwrap((await u.json()).wrap), bits);
+  assert.equal((await call('/api/unlock', { method: 'POST', body: JSON.stringify({ token: 'wrong' }) })).status, 401);
+});
+
+test('notifications go only to browser push services, never to an address someone made up', async () => {
+  const { call, auth } = await server();
+  for (const endpoint of ['https://evil.example/x', 'https://web.push.apple.com.evil.example/x', 'http://web.push.apple.com/x', 'not a url'])
+    assert.equal((await call('/api/push', { method: 'POST', token: auth, body: JSON.stringify({ endpoint }) })).status, 400, endpoint);
+  for (const endpoint of ['https://web.push.apple.com/abc', 'https://fcm.googleapis.com/fcm/send/abc', 'https://updates.push.services.mozilla.com/wpush/v2/abc', 'https://wns2-par02p.notify.windows.com/w/?token=abc'])
+    assert.equal((await call('/api/push', { method: 'POST', token: auth, body: JSON.stringify({ endpoint }) })).status, 200, endpoint);
 });
 
 test('every API answer and every page carries no-cache / no-sniff / no-framing headers', async () => {
