@@ -1,6 +1,6 @@
 {
-  "name": "Finance",
-  "short_name": "Finance",
+  "name": "Hisaab",
+  "short_name": "Hisaab",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

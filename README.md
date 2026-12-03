@@ -1,4 +1,4 @@
-# Finance: track spending, investments and your daily allowance in one private app
+# Hisaab: track spending, investments and your daily allowance in one private app
 
 **Private, self-hosted personal finance management app for Indians.**
 

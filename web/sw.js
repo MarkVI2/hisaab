@@ -22,7 +22,7 @@ const authToken = () => new Promise(res => {
   o.onerror = () => res(null);
 });
 self.addEventListener('push', e => e.waitUntil((async () => {
-  let n = { title: 'Finance', body: 'Something needs your attention. Tap to open.', tab: 'today', tag: 'fm' };
+  let n = { title: 'Hisaab', body: 'Something needs your attention. Tap to open.', tab: 'today', tag: 'fm' };
   try { n = await (await fetch('/api/notice', { headers: { authorization: 'Bearer ' + (await authToken()) } })).json(); } catch {}
   // renotify: a repeat with the same tag (second test, another unsorted payment) must alert again, not silently replace.
   await self.registration.showNotification(n.title, { body: n.body, icon: 'icon.png', tag: n.tag, renotify: true, data: { tab: n.tab } });

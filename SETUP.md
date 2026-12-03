@@ -134,7 +134,7 @@ Your passphrase continues to work. In the same section, you can set **Auto-lock*
 
 This needs iOS 18 or later, Safari 18 or later on Mac, or a current version of Chrome.
 
-To remove it: tap **Turn off**. Then delete the passkey named "Finance" in the **Passwords** app.
+To remove it: tap **Turn off**. Then delete the passkey named "Hisaab" (or "Finance", if you set it up before the app was renamed) in the **Passwords** app.
 
 ## 8. Send bank SMS to the app (iPhone, optional)
 
@@ -182,7 +182,7 @@ The app tells you when a payment needs a category, and the day before your SIP i
 2. Go to **Settings → Notifications** and tap **Turn on**. Allow notifications.
 3. Tap **Send a test** to make sure that they work.
 
-Do this on each device. If you blocked notifications, allow them again in iPhone **Settings → Notifications → Finance**.
+Do this on each device. If you blocked notifications, allow them again in iPhone **Settings → Notifications → Hisaab**.
 
 Reference: [WebKit: Web Push for web apps on iOS](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/).
 
