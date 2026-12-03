@@ -53,6 +53,19 @@ If Cloudflare asks for a workers.dev subdomain, add one in the Cloudflare dashbo
 
 To update: `git pull && npm test && npm run deploy`.
 
+## Face ID, Touch ID and Windows Hello
+
+The app can unlock with a passkey instead of the passphrase. The passkey stays on the device. The app's key is encrypted until Face ID, Touch ID or Windows Hello succeeds.
+
+1. Unlock one time with your passphrase on the device.
+2. Go to Settings → Data & security → **Face ID** (on a Mac: **Touch ID**) → **Turn on**.
+3. If the app shows **Finish**, tap it and confirm one more time. Some browsers ask two times.
+
+- Do these steps on each device. The setting does not sync.
+- Your passphrase always works too.
+- **Turn off** removes the unlock from the app. The passkey named "Finance" stays in your passwords. Delete it in the Passwords app (or your browser's password manager).
+- **Forget this device** removes all app data and the passkey unlock from the device.
+
 ## Bank SMS (iPhone Shortcut)
 
 1. In the app, go to Settings → Bank SMS. Copy the URL and the token.
