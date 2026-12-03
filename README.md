@@ -1,4 +1,4 @@
-# Finance
+# Finance: know where your money goes and how much you can spend today
 
 **Private, self-hosted personal finance management app for Indians.**
 
