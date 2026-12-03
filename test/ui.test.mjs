@@ -426,6 +426,49 @@ test('holdings: a total typed as "avg cost" is read as the total; editing saves 
   assert.match(text(views.invest()), /▲ ₹16,389/);
 });
 
+test('lock: passphrase opens this device\'s copy offline; Face ID / Touch ID through a passkey; auto-lock when idle', async () => {
+  const salt = C.randB64(16), k = await C.deriveKeys('correct horse battery', salt);
+  await fresh([tx('a', today, 10, 'dr', 'Tea')]);
+  idb.set('vault', { ver: 3, dirty: false, blob: await C.encrypt(k.encKey, S.doc) }); idb.set('salt', salt);
+  Object.assign(S, { encKey: null, authToken: null, doc: null, bits: null, bio: null });
+  await submit('unlock', { pass: 'wrong passphrase!' });
+  assert.match(nodes['#status'].textContent, /Wrong passphrase/);
+  assert.equal(S.encKey, null, 'a wrong passphrase leaves the app locked');
+  await submit('unlock', { pass: 'correct horse battery' });
+  assert.equal(S.authToken, k.authToken);
+  assert.ok(S.doc.txns.a && S.bits, 'opened offline from the local copy');
+
+  // a passkey whose PRF secret comes on the second prompt (as in Chrome), then unlock with it
+  const prf = crypto.getRandomValues(new Uint8Array(32)), asked = [];
+  navigator.credentials = {
+    create: async o => (asked.push(o.publicKey.authenticatorSelection.userVerification), { rawId: new Uint8Array([7, 7]).buffer, getClientExtensionResults: () => ({ prf: { enabled: true } }) }),
+    get: async o => (asked.push(o.publicKey.userVerification), { getClientExtensionResults: () => ({ prf: { results: { first: prf.buffer } } }) }),
+  };
+  globalThis.PublicKeyCredential = function () {};
+  await tap({ act: 'bio' }); await settle();
+  assert.match(nodes['#status'].textContent, /Almost done/);
+  await tap({ act: 'bio' }); await settle();
+  assert.ok(S.bio.wrapped && idb.get('bio').wrapped);
+  assert.deepEqual(asked, ['required', 'required'], 'Face ID / Touch ID is always required');
+  S.tab = 'settings'; assert.match(text(views.settings()), /Touch ID|Face ID|biometrics/);
+
+  await tap({ act: 'lock' }); await settle();
+  assert.deepEqual(idb.get('keys'), { authToken: k.authToken }, 'locked: no vault key on this device');
+  await tap({ act: 'biounlock' }); await settle();
+  const back = idb.get('keys');
+  assert.equal(back.authToken, k.authToken);
+  assert.equal((await C.decrypt(back.encKey, idb.get('vault').blob)).txns.a.desc, 'Tea', 'the passkey gave back the same vault key');
+
+  // idle past the auto-lock time, then the app comes back to the foreground: it locks
+  Object.assign(S, { encKey: back.encKey, authToken: back.authToken });
+  await tap({ act: 'lockmins', mins: '1' });
+  assert.equal(idb.get('lockMins'), 1);
+  const now = Date.now; Date.now = () => now() + 2 * 60e3;
+  try { document.visibilityState = 'visible'; on.visibilitychange(); await settle(); } finally { Date.now = now; document.visibilityState = 'hidden'; }
+  assert.deepEqual(idb.get('keys'), { authToken: k.authToken });
+  delete globalThis.PublicKeyCredential; delete navigator.credentials;
+});
+
 test('every screen renders without undefined / NaN', async () => {
   await fresh([tx('a', today, 120, 'dr', 'Go Grab'), tx('b', today, 13333, 'cr', 'NEFT ACME', { acct: 'SC-4567' })]);
   for (const v of Object.keys(views)) assert.doesNotMatch(views[v](), /undefined|NaN|\[object/, v);

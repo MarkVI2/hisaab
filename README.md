@@ -25,6 +25,8 @@ Oh, and if you have recurring payments, it reminds you to keep enough balance in
 - Your server keeps only encrypted data. It cannot read your transactions.
 - Your server seals each SMS for your devices when it receives the SMS.
 - Notifications contain no amounts and no names.
+- The app locks after 5 minutes without a tap (Settings → Data & security → Auto-lock). When it is locked, the device keeps only encrypted data.
+- You can unlock with Face ID, Touch ID or Windows Hello instead of the passphrase. A passkey on the device protects the key. This needs a browser with the WebAuthn PRF extension (iOS 18 or later, Safari 18 or later, current Chrome).
 - Only this app's own scripts run on its pages (Content Security Policy), and no other site can frame it.
 - If your Bank SMS token leaks, replace it in Settings → Bank SMS. The old token stops working immediately. A leaked token can add at most 500 messages before the app collects them.
 - **You cannot reset the passphrase.** If you forget it, you lose your data. Download a backup from Settings → Data & security.

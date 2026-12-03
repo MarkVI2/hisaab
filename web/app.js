@@ -16,6 +16,59 @@ const idb = (mode, fn) => new Promise((res, rej) => {
 });
 const kv = { get: k => idb('readonly', s => s.get(k)), set: (k, v) => idb('readwrite', s => s.put(v, k)), clear: () => idb('readwrite', s => s.clear()) };
 
+// ---- auto-lock + biometric unlock ----
+// Locked = this device holds no vault key: its copy stays encrypted until your passphrase, or Face ID / Touch ID /
+// Windows Hello through a passkey, gives the key back. Both settings are per device (kv), not in the synced vault.
+const LOCK_CHOICES = [[1, '1 min'], [5, '5 min'], [15, '15 min'], [60, '1 hour'], [0, 'Never']];
+let lastSeen = Date.now(), wrote = 0;
+const lockMs = () => (S.lockMins === 0 ? Infinity : (S.lockMins ?? 5) * 60e3);
+const seen = () => { lastSeen = Date.now(); if (S.encKey && lastSeen - wrote > 15e3) { wrote = lastSeen; kv.set('active', lastSeen).catch(() => {}); } };
+for (const ev of ['pointerdown', 'keydown', 'touchstart']) addEventListener(ev, seen, { passive: true });
+async function lock() {
+  if (!S.encKey) return;
+  if (S.doc) await saveLocal(); // unsynced changes stay, encrypted
+  // ponytail: the auth token stays so notifications can fetch their generic text; it opens only ciphertext on the server
+  await kv.set('keys', { authToken: S.authToken });
+  location.reload(); // drops every decrypted value from memory
+}
+const lockIfIdle = () => S.encKey && Date.now() - lastSeen > lockMs() && lock();
+setInterval(lockIfIdle, 15e3);
+
+const rnd = n => crypto.getRandomValues(new Uint8Array(n));
+const bioName = () => (/iPhone|iPad/.test(navigator.userAgent) ? 'Face ID' : /Mac/.test(navigator.userAgent) ? 'Touch ID' : 'biometrics');
+// The passkey's PRF output (given only after Face ID / Touch ID) unwraps the key. WebAuthn needs the tap that started
+// it, so these call the browser before anything else is awaited.
+async function bioPrf(b) {
+  const c = await navigator.credentials.get({ publicKey: { challenge: rnd(32), allowCredentials: [{ type: 'public-key', id: C.unb64(b.id) }],
+    userVerification: 'required', timeout: 60e3, extensions: { prf: { eval: { first: C.unb64(b.salt) } } } } });
+  const r = c?.getClientExtensionResults().prf?.results?.first;
+  if (!r) throw new Error(`This browser can't unlock with ${bioName()}. Use your passphrase.`);
+  return new Uint8Array(r);
+}
+async function bioSetup() {
+  if (!S.bits) throw new Error(`Tap Lock now, unlock with your passphrase, then turn on ${bioName()}.`);
+  let b = S.bio;
+  if (!b) {
+    const salt = rnd(32);
+    const c = await navigator.credentials.create({ publicKey: { rp: { name: 'Finance' }, user: { id: rnd(16), name: 'Finance', displayName: 'Finance' },
+      challenge: rnd(32), pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }], timeout: 60e3,
+      authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'preferred', userVerification: 'required' }, extensions: { prf: { eval: { first: salt } } } } });
+    const prf = c.getClientExtensionResults().prf;
+    if (!prf?.enabled && !prf?.results) throw new Error(`This browser can't keep your key behind ${bioName()}. Keep using your passphrase.`);
+    b = { id: C.b64(new Uint8Array(c.rawId)), salt: C.b64(salt) };
+    if (prf.results?.first) b.wrapped = await C.wrapBits(new Uint8Array(prf.results.first), S.bits);
+  } else b = { ...b, wrapped: await C.wrapBits(await bioPrf(b), S.bits) }; // some browsers give the PRF only on a second prompt
+  await kv.set('bio', (S.bio = b));
+  render();
+  status(b.wrapped ? `${bioName()} unlock is on for this device` : `Almost done: tap Finish and confirm with ${bioName()} once more.`);
+}
+async function bioUnlock() {
+  const k = await C.keysFromBits(await C.unwrapBits(await bioPrf(S.bio), S.bio.wrapped));
+  await kv.set('keys', { encKey: k.encKey, authToken: k.authToken });
+  await kv.set('active', Date.now());
+  location.reload();
+}
+
 // ---- state ----
 const S = { tab: 'today', filter: 'all', sheet: null, month: localDate().slice(0, 7), prices: {}, names: {}, dirty: false, ver: 0 };
 let view = null; // memoised enrich() result, reset on any doc change
@@ -594,8 +647,15 @@ const views = {
         <div class="raw">${esc(u.text)}</div></div><button class="link" data-dun="${esc(k)}">Dismiss</button></div>`).join('') + '<p class="mute hint">Send these to me to teach the app the format.</p>', true) : ''))
     + group('Data & security', row('swap', 'Sync', S.lastSync ? `Synced ${S.lastSync}` : 'Not yet', `<button class="btn" data-act="sync" style="width:100%">Sync now</button>`)
       + row('file', 'Encrypted backup', 'Download', `<p class="mute">A file only your passphrase can open. Keep it somewhere safe.</p><button class="btn" data-act="backup" style="width:100%">Download backup</button>`)
-      + row('lock', 'Lock this device', '', `<p class="mute">Removes the keys from this device; you'll need your passphrase to open the app again. Your data stays synced.</p>
-        <button class="btn" data-act="lock" style="width:100%;background:var(--bad)">Lock now</button>`),
+      + row('lock', 'Auto-lock', S.lockMins === 0 ? 'Never' : 'After ' + LOCK_CHOICES.find(([m]) => m === (S.lockMins ?? 5))[1], `<p class="mute">Locks after this long without a tap, and when you come back after that long. Locked, this device holds only encrypted data.</p>
+        <div class="filters" style="margin:10px 0;flex-wrap:wrap">${LOCK_CHOICES.map(([m, l]) => `<button data-act="lockmins" data-mins="${m}" aria-pressed="${(S.lockMins ?? 5) === m}">${l}</button>`).join('')}</div>
+        <button class="btn" data-act="lock" style="width:100%">Lock now</button>`)
+      + row('shield', bioName(), S.bio?.wrapped ? 'On' : 'Off', !globalThis.PublicKeyCredential ? '<p class="mute">Not available in this browser.</p>'
+        : S.bio?.wrapped ? `<p class="mute">Unlock with ${bioName()} instead of your passphrase on this device. Your key stays encrypted until ${bioName()} succeeds.</p><button class="btn" data-act="biooff" style="width:100%">Turn off</button>`
+        : `<p class="mute">Unlock this device with ${bioName()} instead of typing your passphrase. Your passphrase still works.${S.bits ? '' : ' Needs one passphrase unlock first: tap Lock now above, then unlock with your passphrase.'}</p>
+          <button class="btn" data-act="bio" style="width:100%">${S.bio ? 'Finish' : 'Turn on'}</button>`)
+      + row('x', 'Forget this device', '', `<p class="mute">Removes everything from this device, ${bioName()} unlock included. Your data stays synced; you'll need your passphrase here again.</p>
+        <button class="btn" data-act="forget" style="width:100%;background:var(--bad)">Forget this device</button>`),
       'Forgetting the passphrase means nobody, including me, can recover the data.')
     + '<div style="height:24px"></div>';
   },
@@ -710,7 +770,12 @@ document.addEventListener('click', async e => {
   else if (d.act === 'sort') openSort();
   else if (d.act === 'push') enablePush().catch(err => status(err.message));
   else if (d.act === 'pushtest') api('/push/test', { method: 'POST' }).then(r => r.json()).then(r => status(r.sent.length ? 'Test sent' : 'No device has notifications on yet')).catch(err => status(err.message));
-  else if (d.act === 'lock') { await kv.clear(); location.reload(); }
+  else if (d.act === 'lock') lock();
+  else if (d.act === 'forget') { await kv.clear(); location.reload(); }
+  else if (d.act === 'lockmins') { S.lockMins = +d.mins; await kv.set('lockMins', S.lockMins); render(); }
+  else if (d.act === 'bio') bioSetup().catch(err => status(err.name === 'NotAllowedError' ? 'Cancelled' : err.message));
+  else if (d.act === 'biooff') { await kv.set('bio', (S.bio = null)); render(); status('Turned off. You can also delete the "Finance" passkey in the Passwords app.'); }
+  else if (d.act === 'biounlock') bioUnlock().catch(err => status(err.name === 'NotAllowedError' ? 'Cancelled. Use your passphrase.' : err.message));
   else if (d.act === 'backup') {
     const { salt } = await (await fetch('/api/salt')).json();
     const a = Object.assign(document.createElement('a'), { download: `finance-backup-${shownDay}.json`,
@@ -807,8 +872,9 @@ function saveSettings(v, extra = {}) {
 // ---- unlock / first-run ----
 async function unlock(pass, confirm, setupCode) {
   status('Deriving key…'); // PBKDF2 600k: ~0.5–1 s, only on unlock
-  const r = await fetch('/api/salt');
-  if (r.status === 404) {
+  const local = await kv.get('vault'), knownSalt = local && (await kv.get('salt'));
+  const r = knownSalt ? null : await fetch('/api/salt');
+  if (r?.status === 404) {
     if (pass.length < 12) throw new Error('Use at least 12 characters, e.g. four random words');
     if (pass !== confirm) throw new Error('Passphrases differ');
     const salt = C.randB64(16), keys = await C.newInboxKeys(), token = C.randB64(24);
@@ -816,14 +882,23 @@ async function unlock(pass, confirm, setupCode) {
     S.doc = { txns: {}, holdings: {}, unparsed: {}, settings: { ...DEFAULTS }, inbox: { priv: keys.priv, token } };
     await api('/init', { method: 'POST', body: JSON.stringify({ setupCode, salt, authHash: await C.sha256(S.authToken), inboxHash: await C.sha256(token), pubkey: keys.pub, blob: await C.encrypt(S.encKey, S.doc) }) });
     S.ver = 1;
+    await kv.set('salt', salt);
+  } else if (local) { // this device's encrypted copy: works offline, and a wrong passphrase fails to open it
+    const k = await C.deriveKeys(pass, knownSalt);
+    S.doc = await C.decrypt(k.encKey, local.blob).catch(() => { throw new Error('Wrong passphrase'); });
+    Object.assign(S, k, { ver: local.ver, dirty: local.dirty });
   } else {
-    Object.assign(S, await C.deriveKeys(pass, (await r.json()).salt));
+    const salt = (await r.json()).salt;
+    Object.assign(S, await C.deriveKeys(pass, salt));
     const v = await (await api('/vault')).json();
     S.doc = await C.decrypt(S.encKey, v.blob);
     S.ver = v.ver;
+    await kv.set('salt', salt);
   }
   S.doc.settings = withDefaults(S.doc.settings);
   await kv.set('keys', { encKey: S.encKey, authToken: S.authToken });
+  lastSeen = Date.now(); await kv.set('active', lastSeen);
+  sync();
   await saveLocal();
   status('');
   document.activeElement?.blur();
@@ -858,7 +933,9 @@ async function boot() {
     .map(([t, i, l]) => `<button data-tab="${t}">${ic(i)}${l}</button>`).join('');
   $('#fab').innerHTML = ic('plus');
   const keys = await kv.get('keys').catch(() => null);
-  if (keys) {
+  S.bio = await kv.get('bio').catch(() => null); S.lockMins = await kv.get('lockMins').catch(() => undefined);
+  if (keys?.encKey && Date.now() - ((await kv.get('active')) || 0) > lockMs()) { await kv.set('keys', { authToken: keys.authToken }); keys.encKey = null; }
+  if (keys?.encKey) {
     Object.assign(S, keys);
     const local = await kv.get('vault');
     if (local) {
@@ -871,12 +948,14 @@ async function boot() {
       return sync();
     }
   }
-  const salt = await fetch('/api/salt').catch(() => ({})), first = salt.status === 404, needCode = first && (await salt.json().catch(() => ({}))).setup;
+  const salt = (await kv.get('vault')) ? {} : await fetch('/api/salt').catch(() => ({})), first = salt.status === 404, needCode = first && (await salt.json().catch(() => ({}))).setup;
+  const bio = !first && S.bio?.wrapped;
   app.innerHTML = `<div class="lock"><div class="badge">${ic(first ? 'sprout' : 'lock')}</div><div class="hello">${first ? 'Welcome' : greet()}
     <small class="mute">${day(shownDay, { weekday: 'long', day: 'numeric', month: 'long' })}</small></div>
+    ${bio ? `<button class="btn" data-act="biounlock" style="width:100%;margin-bottom:12px">${ic('shield')} Unlock with ${bioName()}</button>` : ''}
     <form class="card" data-form="unlock">
     ${needCode ? '<label>Setup code <span style="font-weight:400">(printed by npm run setup)</span><input name="code" autocomplete="off" autocapitalize="off" required></label>' : ''}
-    <label>Passphrase<input name="pass" type="password" autocomplete="${first ? 'new' : 'current'}-password" required autofocus></label>
+    <label>Passphrase<input name="pass" type="password" autocomplete="${first ? 'new' : 'current'}-password" required${bio ? '' : ' autofocus'}></label>
     ${first ? '<label>Confirm<input name="confirm" type="password" autocomplete="new-password" required></label><p class="mute" style="margin-top:10px">Everything is encrypted on this device before upload. The passphrase cannot be reset, so write it down.</p>' : ''}
     <button class="btn" style="width:100%">${first ? 'Create my vault' : 'Unlock'}</button></form></div>`;
 }
@@ -940,7 +1019,10 @@ addEventListener('touchend', async () => {
 });
 // iOS ignores user-scalable=no for pinch; block the gesture so the UI never zooms (system Zoom in Accessibility still works).
 for (const ev of ['gesturestart', 'gesturechange']) document.addEventListener(ev, e => e.preventDefault(), { passive: false });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { checkDay(); sync(); } });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') return S.encKey && kv.set('active', lastSeen);
+  if (!lockIfIdle()) { checkDay(); sync(); } // back after longer than the auto-lock time: lock instead
+});
 setInterval(() => { checkDay(); if (document.visibilityState === 'visible') sync(); }, 60_000);
 boot().catch(e => status(e.message));
 

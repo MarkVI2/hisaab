@@ -17,16 +17,26 @@ export const sha256 = async s => b64(await S.digest('SHA-256', te.encode(s)));
 // Salted hash of a payee key, so the server can tell "seen before" without holding a readable payee list.
 export const knownHash = async (salt, key) => (await sha256(salt + '|' + key)).slice(0, 16);
 
-// Passphrase -> { encKey (never leaves device), authToken (server stores only its hash) }
+// Passphrase -> { encKey (never leaves device), authToken (server stores only its hash), bits (kept in memory only,
+// to wrap for Face ID / biometric unlock) }
 export async function deriveKeys(passphrase, salt) {
   const base = await S.importKey('raw', te.encode(passphrase), 'PBKDF2', false, ['deriveBits']);
-  const bits = await S.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: unb64(salt), iterations: 600_000 }, base, 256);
+  return keysFromBits(new Uint8Array(await S.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: unb64(salt), iterations: 600_000 }, base, 256)));
+}
+export async function keysFromBits(bits) {
   const hk = await S.importKey('raw', bits, 'HKDF', false, ['deriveKey', 'deriveBits']);
   return {
     encKey: await S.deriveKey(hkdf('vault'), hk, AES, false, ['encrypt', 'decrypt']),
     authToken: b64(await S.deriveBits(hkdf('auth'), hk, 256)),
+    bits,
   };
 }
+
+// Biometric unlock: a passkey's PRF output (released only after Face ID / Touch ID / Windows Hello) wraps the
+// passphrase-derived bits. Without the passkey the wrapped copy on this device is useless.
+const prfKey = async prf => S.deriveKey(hkdf('biometric'), await S.importKey('raw', prf, 'HKDF', false, ['deriveKey']), AES, false, ['encrypt', 'decrypt']);
+export const wrapBits = async (prf, bits) => aes(await prfKey(prf), bits);
+export const unwrapBits = async (prf, wrapped) => new Uint8Array(await unaes(await prfKey(prf), wrapped));
 
 const pipe = async (bytes, stream) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
 
