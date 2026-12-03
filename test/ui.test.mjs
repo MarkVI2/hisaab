@@ -384,6 +384,20 @@ test('unrecognised messages are re-checked on open: a duplicate of an existing p
   assert.ok(list().some(t => t.desc === 'Go Grab'), 'the newly understood one is added');
 });
 
+test('Kite: synced holdings show with Kite prices and replace the previous sync; hand-added ones stay', async () => {
+  await fresh([]);
+  const { mergeKite } = await import('../web/budget.js');
+  S.doc.holdings = mergeKite({ m: { id: 'm', type: 's', code: 'ABC.NS', name: 'ABC', qty: 1, avg: 10, updatedAt: 1 } },
+    { stocks: [{ symbol: 'NIFTYBEES', exchange: 'NSE', qty: 12, avg: 250, price: 290 }], mf: [{ symbol: 'INF000000001', fund: 'SAMPLE FLEXI CAP FUND', qty: 31.5, avg: 100, price: 120 }] }, Date.now());
+  S.tab = 'invest';
+  const h = text(views.invest());
+  assert.ok(views.invest().includes('data-act="kite"'), 'Sync from Kite button');
+  assert.match(h, /NIFTYBEES 12 × ₹290\.00\/- · Kite/);
+  assert.match(h, /SAMPLE FLEXI CAP FUND 31\.5 × ₹120\.00\/- · Kite/);
+  assert.match(h, /Kite · synced/);
+  assert.ok(views.invest().includes('data-delh="m"') && !views.invest().includes('data-delh="kite:'), 'only hand-added holdings can be removed by hand');
+});
+
 test('every screen renders without undefined / NaN', async () => {
   await fresh([tx('a', today, 120, 'dr', 'Go Grab'), tx('b', today, 13333, 'cr', 'NEFT ACME', { acct: 'SC-4567' })]);
   for (const v of Object.keys(views)) assert.doesNotMatch(views[v](), /undefined|NaN|\[object/, v);

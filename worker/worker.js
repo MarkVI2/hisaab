@@ -31,6 +31,37 @@ const vapid = db => lazy(db, 'vapid', async () => {
 const salt = db => lazy(db, 'salt', () => b64(crypto.getRandomValues(new Uint8Array(16))));
 
 // Web Push with VAPID (RFC 8292), no payload: nothing for Apple/Google's push relay to read.
+// ---- Zerodha Kite (free "Personal" API): read holdings once per sync, keep nothing ----
+const KITE = env => env.KITE_API || 'https://api.kite.trade'; // overridable only so tests can use a fake Kite
+const hex = async s => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map(b => b.toString(16).padStart(2, '0')).join('');
+const htmlEsc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const page = (title, msg) => new Response(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>
+<body style="font:17px -apple-system,system-ui,sans-serif;padding:48px 24px;text-align:center;background:#111;color:#eee"><h2>${title}</h2><p>${msg}</p>
+<p><a href="/#invest" style="color:#4c9">Back to the app</a></p>`, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+
+async function kiteCallback(env, ctx, db, row, q) {
+  const st = await kvGet(db, 'kiteState');
+  await kvSet(db, 'kiteState', null); // one attempt per Sync tap
+  if (!row || !st || q.get('state') !== st.state || Date.now() - st.at > 10 * 60e3) return page('Sync expired', 'Start again from Invest → Sync from Kite.');
+  if (q.get('status') !== 'success' || !q.get('request_token')) return page('Sync cancelled', 'Nothing was changed.');
+  try {
+    const key = env.KITE_API_KEY, rt = q.get('request_token'), v3 = { 'X-Kite-Version': '3' };
+    const sess = await (await fetch(KITE(env) + '/session/token', { method: 'POST', headers: { ...v3, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ api_key: key, request_token: rt, checksum: await hex(key + rt + env.KITE_API_SECRET) }) })).json();
+    const token = sess?.data?.access_token;
+    if (!token) throw new Error(sess?.message || 'login failed');
+    const auth = { ...v3, Authorization: `token ${key}:${token}` };
+    const get = async path => (await (await fetch(KITE(env) + path, { headers: auth })).json())?.data || [];
+    const [stocks, mf] = await Promise.all([get('/portfolio/holdings'), get('/mf/holdings')]); // read-only calls; no order endpoint is ever used
+    ctx?.waitUntil(fetch(`${KITE(env)}/session/token?api_key=${encodeURIComponent(key)}&access_token=${encodeURIComponent(token)}`, { method: 'DELETE', headers: v3 }).catch(() => {}));
+    const payload = { at: Date.now(),
+      stocks: stocks.map(x => ({ symbol: x.tradingsymbol, exchange: x.exchange, qty: (x.quantity || 0) + (x.t1_quantity || 0), avg: x.average_price, price: x.last_price })).filter(x => x.qty > 0),
+      mf: mf.map(x => ({ symbol: x.tradingsymbol, fund: x.fund, qty: x.quantity, avg: x.average_price, price: x.last_price })).filter(x => x.qty > 0) };
+    await kvSet(db, 'kiteSealed', await seal(JSON.parse(row.pubkey), payload)); // readable only by your devices
+    return page('Holdings synced', `${payload.stocks.length + payload.mf.length} holdings. Go back to the app to see them.`);
+  } catch (e) { return page('Sync failed', 'Zerodha said: ' + htmlEsc(e.message)); }
+}
+
 async function notify(env, kind) {
   const db = env.DB, prev = await kvGet(db, 'notice');
   await kvSet(db, 'notice', { kind, n: kind === 'classify' && prev?.kind === 'classify' ? prev.n + 1 : 1 });
@@ -106,7 +137,22 @@ export default {
       return json({ ok: true });
     }
 
+    // Zerodha sends the browser back here after you log in (no app token on a redirect; the one-time state proves it's yours)
+    if (p === '/api/kite/callback') return kiteCallback(env, ctx, db, row, url.searchParams);
+
     if (!row || hash !== row.auth_hash) return bad(401, 'unauthorised');
+
+    if (p === '/api/kite/start' && m === 'POST') {
+      if (!env.KITE_API_KEY || !env.KITE_API_SECRET) return bad(400, "Kite isn't set up on this server yet (README → Zerodha Kite).");
+      const state = b64u(crypto.getRandomValues(new Uint8Array(16)));
+      await kvSet(db, 'kiteState', { state, at: Date.now() });
+      return json({ url: `https://kite.zerodha.com/connect/login?v=3&api_key=${encodeURIComponent(env.KITE_API_KEY)}&redirect_params=${encodeURIComponent('state=' + state)}` });
+    }
+    if (p === '/api/kite/result') {
+      const sealed = await kvGet(db, 'kiteSealed');
+      if (sealed) await kvSet(db, 'kiteSealed', null); // collected once, then gone from the server
+      return json({ sealed });
+    }
 
     if (p === '/api/vault' && m === 'GET') return json({ ver: row.ver, blob: row.blob });
     if (p === '/api/vault' && m === 'PUT') {

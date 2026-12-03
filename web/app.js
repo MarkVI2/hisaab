@@ -1,6 +1,6 @@
 import * as C from './crypto.js';
 import { parseSms, parseStatementFile, parseRows, resolveAcct, addTxn, idOf, BANK_NAMES, localDate, merchantKey, isNoise, ownRules, taught, vague, isCashIn } from './parse.js';
-import { DEFAULTS, withDefaults, CATS, ONE_OFF, friends, passThroughs, enrich, summary, merge, isSpend, spendOf, sumSpend, streak, addDays, balances, sipCheck } from './budget.js';
+import { DEFAULTS, withDefaults, CATS, ONE_OFF, friends, passThroughs, mergeKite, enrich, summary, merge, isSpend, spendOf, sumSpend, streak, addDays, balances, sipCheck } from './budget.js';
 import { ic } from './icons.js';
 
 // ---- tiny IndexedDB key/value (CryptoKey objects are stored as non-extractable handles) ----
@@ -106,6 +106,17 @@ async function syncNow() {
         else if (msg.text.trim() && !isNoise(msg.text)) (S.doc.unparsed ??= {})[`${msg.at}-${m.id}`] = { ...msg, updatedAt: Date.now() };
         S.dirty = true; view = null;
       } catch (e) { console.warn('inbox item', m.id, e); }
+    }
+    if (await kv.get('kiteWaiting')) { // a Kite sync was started: collect its sealed holdings
+      const { sealed } = await (await api('/kite/result')).json();
+      if (sealed) {
+        const k = await C.open(S.doc.inbox.priv, sealed);
+        S.doc.holdings = mergeKite(S.doc.holdings, k, k.at);
+        S.dirty = true; view = null; S.prices = {};
+        await kv.set('kiteWaiting', null);
+        status(`Synced ${k.stocks.length + k.mf.length} holdings from Kite`);
+        if (S.tab === 'invest') loadPrices();
+      }
     }
     for (let i = 0; S.dirty; i++) {
       const r = await api('/vault', { method: 'PUT', body: JSON.stringify({ ver: S.ver, blob: await C.encrypt(S.encKey, S.doc) }) });
@@ -496,10 +507,10 @@ const views = {
     const hs = Object.values(S.doc.holdings).filter(h => !h.deleted);
     let val = 0, cost = 0;
     const rows = hs.map(h => {
-      const p = S.prices[h.type + h.code], v = p ? p * h.qty : null, c = h.avg * h.qty;
+      const p = S.prices[h.type + h.code] ?? h.lastPrice, v = p ? p * h.qty : null, c = h.avg * h.qty;
       if (v != null) { val += v; cost += c; }
       return `<div class="row">${av(h.type === 'mf' ? 'Invest:MF' : 'Invest:Stocks')}<div class="grow"><div>${esc(h.name || S.names[h.type + h.code] || h.code)}</div>
-        <div class="mute">${h.qty} × ${p ? inr(p) : '…'} · <a href="#" data-delh="${esc(h.id)}">remove</a></div></div>
+        <div class="mute">${h.qty} × ${p ? inr2(p) : '…'}${h.src === 'kite' ? ' · Kite' : ` · <a href="#" data-delh="${esc(h.id)}">remove</a>`}</div></div>
         <div class="amt"><div class="n">${v != null ? inr(v) : '…'}</div>${v != null ? `<div class="n ${v < c ? 'neg' : 'pos'}" style="font-size:13px">${v >= c ? '▲' : '▼'} ${inr(Math.abs(v - c))}</div>` : ''}</div></div>`;
     }).join('');
     const bal = balances(list(), S.doc.anchors);
@@ -508,7 +519,9 @@ const views = {
       <div class="chips" style="margin-top:12px"><span class="chip">${ic('bank')} Bank ${inr(cash)}</span><span class="chip">${ic('trend')} Holdings ${inr(val)}</span>
       <span class="chip">${pl >= 0 ? '▲' : '▼'} P&amp;L ${inr(Math.abs(pl))}${cost ? ` (${((pl / cost) * 100).toFixed(1)}%)` : ''}</span></div></section>
     ${accountsCard(list())}
-    <section class="card"><h2>Holdings</h2>${rows || '<p class="mute">None yet. Add your first below.</p>'}</section>
+    <section class="card"><h2>Holdings <button class="link" data-act="kite" style="min-height:0;padding:0">${ic('swap')} Sync from Kite</button></h2>
+      ${(at => at ? `<p class="mute" style="margin:-4px 0 6px">Kite · synced ${new Date(at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</p>` : '')(Math.max(0, ...hs.filter(h => h.src === 'kite').map(h => h.updatedAt)))}
+      ${rows || '<p class="mute">None yet. Sync from Kite, or add one below.</p>'}</section>
     <details class="card"><summary>Add holding</summary><form data-form="holding"><div class="grid">
       <label>Type<select name="type"><option value="s">Stock / ETF</option><option value="mf">Mutual fund</option></select></label>
       <label>Code<input name="code" placeholder="NIFTYBEES.NS or 120716" required></label>
@@ -596,7 +609,7 @@ function checkDay() {
 }
 
 async function loadPrices() {
-  const hs = Object.values(S.doc.holdings).filter(h => !h.deleted && !S.prices[h.type + h.code]);
+  const hs = Object.values(S.doc.holdings).filter(h => !h.deleted && !S.prices[h.type + h.code] && !(h.type === 'mf' && !/^\d+$/.test(h.code)));
   await Promise.all(hs.map(async h => {
     try {
       const r = await api(`/quote?${h.type === 'mf' ? 'mf' : 's'}=${encodeURIComponent(h.code)}`);
@@ -644,6 +657,13 @@ document.addEventListener('click', async e => {
   else if (d.act === 'sheetclose') closeSheet();
   else if (d.act === 'sheetskip') { S.sheet.ids.shift(); S.sheet.whatFor = null; renderSheet(); }
   else if (d.act === 'add') openAdd();
+  else if (d.act === 'kite') {
+    const r = await fetch('/api/kite/start', { method: 'POST', headers: { authorization: 'Bearer ' + S.authToken } }).catch(() => null);
+    const j = await r?.json().catch(() => ({}));
+    if (!r?.ok) return status(j?.error || 'Could not reach your server');
+    await kv.set('kiteWaiting', Date.now());
+    location.href = j.url;
+  }
   else if (d.act === 'clearsearch') { S.q = ''; document.activeElement?.blur(); render(); } // back to the month view
   else if (d.forget) change(doc => (doc.learned[d.forget] = { deleted: true, updatedAt: now }));
   else if (d.act === 'copyurl') { await navigator.clipboard.writeText(location.origin + '/api/inbox'); status('URL copied'); }

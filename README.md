@@ -76,6 +76,23 @@ In Activity, tap **+ → Import a statement**. Anything already captured from SM
 
 The first import also lets the app learn: it spots your likely salary from repeated credits and asks whether that's it.
 
+## Portfolio from Zerodha Kite (optional, free)
+
+Kite's free **Personal** API lets the app read your holdings: stocks, ETFs, and mutual funds held through Coin. It doesn't need market data; prices come from Yahoo Finance and AMFI, or Kite's last price for Coin funds.
+
+1. At [developers.kite.trade](https://developers.kite.trade), create an app of type **Personal**.
+   - **Redirect URL:** `https://<your app>/api/kite/callback`
+2. In your own terminal (so the values never appear anywhere else), run:
+   ```sh
+   npx wrangler secret put KITE_API_KEY -c wrangler.local.toml
+   npx wrangler secret put KITE_API_SECRET -c wrangler.local.toml
+   ```
+3. In the app: **Invest → Sync from Kite**. You log in on Zerodha's own page (password and 2FA never touch the app).
+   - Your server reads your holdings with a one-day token, logs that token out, and seals the holdings for your devices only. It keeps nothing.
+   - Each sync replaces the previous Kite holdings. Ones you added by hand stay as they are.
+
+The server only ever calls Kite's *read* endpoints, never order placement.
+
 ## How the budget works
 
 - **Spending money:** the main income you received **last month** sets this month's budget. A salary paid on the 31st funds the next month; one that arrives late, on the 1st–5th, still counts for that month. Your spending budget is X% of it (30% by default), spread evenly over the days left. Spend less one day and the rest of the month gets a little more.

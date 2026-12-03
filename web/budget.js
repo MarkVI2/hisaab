@@ -198,6 +198,15 @@ export function sipCheck(list, s, today, anchors) {
   return { due, remind: addDays(due, -1), paid, bal, short, need: !paid && (bal == null || short > 0) };
 }
 
+// Holdings from a Kite sync replace the previous Kite ones (sold = removed); holdings you added by hand are untouched.
+export function mergeKite(holdings = {}, k, now = Date.now()) {
+  const out = { ...holdings }, seen = new Set();
+  for (const x of k.stocks || []) { const id = 'kite:' + x.symbol; seen.add(id); out[id] = { id, src: 'kite', type: 's', code: x.symbol + (x.exchange === 'BSE' ? '.BO' : '.NS'), name: x.symbol, qty: x.qty, avg: x.avg, lastPrice: x.price, updatedAt: now }; }
+  for (const x of k.mf || []) { const id = 'kite:mf:' + x.symbol; seen.add(id); out[id] = { id, src: 'kite', type: 'mf', code: x.symbol, name: x.fund, qty: x.qty, avg: x.avg, lastPrice: x.price, updatedAt: now }; }
+  for (const [id, h] of Object.entries(out)) if (h.src === 'kite' && !h.deleted && !seen.has(id)) out[id] = { ...h, deleted: true, updatedAt: now };
+  return out;
+}
+
 // Per-record last-write-wins. Deletes are tombstones (deleted: true) so they sync too.
 export function merge(a, b) {
   const lww = (x, y) => (!x || (y && (y.updatedAt || 0) > (x.updatedAt || 0)) ? y : x);
