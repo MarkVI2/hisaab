@@ -410,6 +410,22 @@ test('result card: green for success, red for errors, with a 10-second bar; tap 
   assert.ok(nodes['#notice'].innerHTML.includes('notice bad'));
 });
 
+test('holdings: a total typed as "avg cost" is read as the total; editing saves units + total invested', async () => {
+  await fresh([]);
+  S.doc.holdings = { m: { id: 'm', type: 'mf', code: '118834', name: 'Sample Large & Midcap Fund', qty: 901.398, avg: 164926, updatedAt: 1 } };
+  S.prices['mf118834'] = 184.59;
+  S.tab = 'invest';
+  let h = text(views.invest());
+  assert.match(h, /₹1,66,389 ▲ ₹1,463/, "value 1,66,389 against 1,64,926 invested: a gain, not a loss of crores");
+  assert.doesNotMatch(h, /99\.9%/);
+  await tap({ edith: 'm' });
+  assert.ok(sheet().includes('name="invested"') && sheet().includes('value="164926"'));
+  await submit('holding', { id: 'm', type: 'mf', code: '118834', qty: '901.398', invested: '150000' });
+  assert.equal(S.sheet, null);
+  assert.deepEqual([S.doc.holdings.m.invested, Math.round(S.doc.holdings.m.avg * 100) / 100], [150000, 166.41]);
+  assert.match(text(views.invest()), /▲ ₹16,389/);
+});
+
 test('every screen renders without undefined / NaN', async () => {
   await fresh([tx('a', today, 120, 'dr', 'Go Grab'), tx('b', today, 13333, 'cr', 'NEFT ACME', { acct: 'SC-4567' })]);
   for (const v of Object.keys(views)) assert.doesNotMatch(views[v](), /undefined|NaN|\[object/, v);

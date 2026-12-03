@@ -1,10 +1,14 @@
 # Finance
 
-A private personal finance app for Indian bank accounts. You host it on your own Cloudflare account. It is free.
+**Private, self-hosted personal finance management app for Indians.**
 
-The app reads your bank SMS and statements. It calculates how much you can spend each day. It tracks your investments.
+My money was being drained and I had no idea what exactly was hogging my finances. After a lot of research, I never found an app tailored to my needs. So one evening I got bored and, with the power of Claude, built one: private, self-hosted, encrypted, and accessible by nobody but me. It tracks all of my finances: investments, income and expenses. On top of that, based on the rules I set, it calculates how much I am allowed to spend per day and per month.
 
-It works on iPhone and Mac as an installed app. The app encrypts all data on your device before it syncs.
+To solve my original problem, I asked Claude to build a tagging system that reads each transaction and automatically tags what kind of expense it was.
+
+There is a learning curve, but I have tried to make sure you can start tracking your finances within 30 minutes of self-hosting the app.
+
+Oh, and if you have recurring payments, it reminds you to keep enough balance in your savings account. (Mostly savings accounts, since I am a student with no credit with the banking moguls yet.)
 
 ## Features
 

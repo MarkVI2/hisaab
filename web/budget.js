@@ -198,6 +198,10 @@ export function sipCheck(list, s, today, anchors) {
   return { due, remind: addDays(due, -1), paid, bal, short, need: !paid && (bal == null || short > 0) };
 }
 
+// What a holding cost you. Newer holdings store the total invested; older hand-added ones stored a per-unit cost, and a
+// per-unit cost more than 10× today's price was almost certainly the total typed into that field.
+export const costOf = (h, price) => h.invested ?? (price && h.avg > price * 10 ? h.avg : h.avg * h.qty);
+
 // Holdings from a Kite sync replace the previous Kite ones (sold = removed); holdings you added by hand are untouched.
 export function mergeKite(holdings = {}, k, now = Date.now()) {
   const out = { ...holdings }, seen = new Set();

@@ -1,6 +1,6 @@
 import * as C from './crypto.js';
 import { parseSms, parseStatementFile, parseRows, resolveAcct, addTxn, idOf, BANK_NAMES, localDate, merchantKey, isNoise, ownRules, taught, vague, isCashIn } from './parse.js';
-import { DEFAULTS, withDefaults, CATS, ONE_OFF, friends, passThroughs, mergeKite, enrich, summary, merge, isSpend, spendOf, sumSpend, streak, addDays, balances, sipCheck } from './budget.js';
+import { DEFAULTS, withDefaults, CATS, ONE_OFF, friends, passThroughs, mergeKite, costOf, enrich, summary, merge, isSpend, spendOf, sumSpend, streak, addDays, balances, sipCheck } from './budget.js';
 import { ic } from './icons.js';
 
 // ---- tiny IndexedDB key/value (CryptoKey objects are stored as non-extractable handles) ----
@@ -47,7 +47,13 @@ const BANK_LABEL = { ICICI: 'ICICI Bank', SC: 'Standard Chartered', HDFC: 'HDFC 
   IDFC: 'IDFC First', YES: 'Yes Bank', INDUSIND: 'IndusInd', BOB: 'Bank of Baroda', PNB: 'Punjab National', CANARA: 'Canara Bank', UNION: 'Union Bank',
   AU: 'AU Small Finance', FEDERAL: 'Federal Bank', IDBI: 'IDBI Bank' };
 // A new accent colour every day (curated hues that all read well with white text).
-const HUES = [160, 200, 250, 280, 310, 340, 20, 45, 180, 230, 265, 325];
+// A different two-colour gradient each day (Today card, Net worth, + button). Each is dark enough for white text; the day's
+// accent (buttons, links) takes the hue of its first colour. Category and chart colours never change.
+const GRADIENTS = [
+  [175, '#0f766e', '#1d4ed8'], [285, '#7c3aed', '#db2777'], [25, '#c2410c', '#be185d'], [215, '#1e3a8a', '#0e7490'],
+  [155, '#047857', '#4d7c0f'], [270, '#7e22ce', '#2563eb'], [40, '#b45309', '#9f1239'], [190, '#334155', '#0f766e'],
+  [345, '#be123c', '#7e22ce'], [235, '#0369a1', '#6d28d9'],
+];
 const doy = d => Math.round((Date.parse(d) - Date.parse(d.slice(0, 4) + '-01-01')) / 864e5);
 const greet = () => { const h = new Date().getHours(); return h < 5 ? 'Up late?' : h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : h < 21 ? 'Good evening' : 'Good night'; };
 
@@ -376,6 +382,7 @@ function renderSheet() {
   const sh = S.sheet, box = $('#sheet');
   if (!sh) return (box.innerHTML = '');
   if (sh.mode === 'add') return (box.innerHTML = sheetWrap('Add a transaction', addBody(sh.form)));
+  if (sh.mode === 'html') return (box.innerHTML = sheetWrap('Edit', sh.html));
   if (sh.mode === 'pass') {
     const p = passThroughs(list(), S.doc.settings.notPass || []).find(x => x.out.id === sh.id);
     if (!p) return closeSheet();
@@ -514,10 +521,10 @@ const views = {
     const hs = Object.values(S.doc.holdings).filter(h => !h.deleted);
     let val = 0, cost = 0;
     const rows = hs.map(h => {
-      const p = S.prices[h.type + h.code] ?? h.lastPrice, v = p ? p * h.qty : null, c = h.avg * h.qty;
+      const p = S.prices[h.type + h.code] ?? h.lastPrice, v = p ? p * h.qty : null, c = costOf(h, p);
       if (v != null) { val += v; cost += c; }
       return `<div class="row">${av(h.type === 'mf' ? 'Invest:MF' : 'Invest:Stocks')}<div class="grow"><div>${esc(h.name || S.names[h.type + h.code] || h.code)}</div>
-        <div class="mute">${h.qty} × ${p ? inr2(p) : '…'}${h.src === 'kite' ? ' · Kite' : ` · <a href="#" data-delh="${esc(h.id)}">remove</a>`}</div></div>
+        <div class="mute">${h.qty} × ${p ? inr2(p) : '…'}${h.src === 'kite' ? ' · Kite' : ` · <a href="#" data-edith="${esc(h.id)}">edit</a> · <a href="#" data-delh="${esc(h.id)}">remove</a>`}</div></div>
         <div class="amt"><div class="n">${v != null ? inr(v) : '…'}</div>${v != null ? `<div class="n ${v < c ? 'neg' : 'pos'}" style="font-size:13px">${v >= c ? '▲' : '▼'} ${inr(Math.abs(v - c))}</div>` : ''}</div></div>`;
     }).join('');
     const bal = balances(list(), S.doc.anchors);
@@ -533,7 +540,7 @@ const views = {
       <label>Type<select name="type"><option value="s">Stock / ETF</option><option value="mf">Mutual fund</option></select></label>
       <label>Code<input name="code" placeholder="NIFTYBEES.NS or 120716" required></label>
       <label>Quantity / units<input name="qty" type="number" step="any" min="0" required></label>
-      <label>Avg cost ₹<input name="avg" type="number" step="any" min="0" required></label></div>
+      <label>Total invested ₹<input name="invested" type="number" step="any" min="0" inputmode="decimal" required></label></div>
       <p class="mute" style="margin-top:8px">Stocks: NSE symbol + <code>.NS</code>. Mutual funds: AMFI scheme code (search on mfapi.in).</p>
       <button class="btn">Add</button></form></details>`;
   },
@@ -595,7 +602,8 @@ const views = {
 function render() {
   if (!S.doc) return;
   if (!S.doc.settings.onboarded) { $('nav').hidden = true; $('#fab').hidden = true; app.innerHTML = onboarding(); return; }
-  document.documentElement.style.setProperty('--h', HUES[doy(shownDay) % HUES.length]);
+  const [hue, g1, g2] = GRADIENTS[doy(shownDay) % GRADIENTS.length], root = document.documentElement.style;
+  root.setProperty('--h', hue); root.setProperty('--g1', g1); root.setProperty('--g2', g2);
   $('nav').hidden = false;
   for (const b of document.querySelectorAll('nav button')) b.dataset.tab === S.tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
   $('nav').style.setProperty('--i', Object.keys(views).indexOf(S.tab)); // slides the glass lens
@@ -635,7 +643,7 @@ document.addEventListener('click', async e => {
   if (who) return setWho(sheetId(), who.dataset.who);
   const add = e.target.closest('[data-add]');
   if (add) { S.sheet.form = add.dataset.add || null; return renderSheet(); }
-  const el = e.target.closest('[data-tab],[data-act],[data-del],[data-delh],[data-dun],[data-open],[data-filter],[data-forget],[data-day],[data-income],[data-pass]');
+  const el = e.target.closest('[data-tab],[data-act],[data-del],[data-delh],[data-dun],[data-open],[data-filter],[data-forget],[data-day],[data-income],[data-pass],[data-edith]');
   if (e.target.closest('.sheet') && !el?.closest('.sheet')) return; // inside the sheet: only its own buttons act, never the backdrop's close
   if (!el) return;
   e.preventDefault();
@@ -657,6 +665,16 @@ document.addEventListener('click', async e => {
   else if (d.act === 'obskip') { saveSettings({ onboarded: true }); S.ob = 0; render(); }
   else if (d.act === 'obrestart') { S.ob = 0; saveSettings({ onboarded: false }); }
   else if (d.filter) { S.filter = d.filter; render(); }
+  else if (d.edith) {
+    const h = S.doc.holdings[d.edith], p = S.prices[h.type + h.code] ?? h.lastPrice;
+    S.sheet = { mode: 'html', html: `<p class="q" style="margin-top:0">Edit ${esc(h.name || S.names[h.type + h.code] || h.code)}</p>
+      <form data-form="holding"><input type="hidden" name="id" value="${esc(h.id)}"><input type="hidden" name="type" value="${esc(h.type)}"><div class="grid">
+      <label>Code<input name="code" value="${esc(h.code)}" required></label>
+      <label>Units<input name="qty" type="number" step="any" min="0" value="${h.qty}" required></label>
+      <label>Total invested ₹<input name="invested" type="number" step="any" min="0" inputmode="decimal" value="${Math.round(costOf(h, p) * 100) / 100}" required></label></div>
+      <button class="btn" style="width:100%">Save</button></form>` };
+    renderSheet();
+  }
   else if (d.delh) change(doc => Object.assign(doc.holdings[d.delh], { deleted: true, updatedAt: now }));
   else if (d.dun) change(doc => Object.assign(doc.unparsed[d.dun], { deleted: true, updatedAt: now }));
   else if (d.act === 'token') { await navigator.clipboard.writeText(S.doc.inbox.token); status('Inbox token copied'); }
@@ -733,8 +751,10 @@ document.addEventListener('submit', async e => {
       closeSheet();
     }
     if (form.dataset.form === 'holding') {
-      const id = 'h:' + C.randB64(9);
-      change(doc => (doc.holdings[id] = { id, type: v.type, code: v.code.trim().toUpperCase(), qty: +v.qty, avg: +v.avg, updatedAt: now }));
+      const id = v.id || 'h:' + C.randB64(9), qty = +v.qty, invested = +v.invested;
+      if (!(qty > 0)) throw new Error('Enter the number of units');
+      change(doc => (doc.holdings[id] = { id, type: v.type, code: v.code.trim().toUpperCase(), qty, invested, avg: invested / qty, updatedAt: now }));
+      if (v.id) closeSheet();
       loadPrices();
     }
     if (form.dataset.form === 'sms') {
