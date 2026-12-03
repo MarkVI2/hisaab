@@ -16,7 +16,9 @@ Oh, and if you have recurring payments, it reminds you to keep enough balance in
 
 ## Screenshots
 
-The screenshots use made-up demo data. They follow your GitHub theme (light or dark).
+The demo and screenshots use made-up data. The screenshots follow your GitHub theme (light or dark).
+
+<p align="center"><img src="screenshots/demo.gif" width="280" alt="Demo: unlock, see today's allowance, sort two payments to a friend, then open Activity and Invest"></p>
 
 | Today | Activity | Invest | Sort a payment |
 |---|---|---|---|
