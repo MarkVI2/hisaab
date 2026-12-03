@@ -53,8 +53,8 @@ Reference: [workers.dev subdomain](https://developers.cloudflare.com/workers/con
 In a terminal:
 
 ```sh
-git clone https://github.com/MarkVI2/finance-manager.git finance
-cd finance
+git clone https://github.com/MarkVI2/hisaab.git
+cd hisaab
 npm install
 npx wrangler login
 npm run setup
@@ -64,13 +64,13 @@ npm run setup
 - `npm run setup` creates the database, deploys the app, and shows two values:
 
 ```
-Your app:    https://finance.<your-subdomain>.workers.dev
+Your app:    https://hisaab.<your-subdomain>.workers.dev
 Setup code:  xxxx-xxxx-xxxx
 ```
 
 Write down the app address. You need the setup code in step 4.
 
-If you lose the setup code, it is in the file `wrangler.local.toml` in the `finance` folder (the line `SETUP_CODE = "…"`). Do not share or commit this file. It is git-ignored.
+If you lose the setup code, it is in the file `wrangler.local.toml` in the `hisaab` folder (the line `SETUP_CODE = "…"`). Do not share or commit this file. It is git-ignored.
 
 If you get the message "needs a workers.dev subdomain", do step 2.3. Then run `npm run setup` again. You can run `npm run setup` again safely.
 
@@ -197,7 +197,7 @@ The SMS automation sends only new payments. To add old months, import a statemen
 | Standard Chartered (PDF only) | Convert it on your computer first (see below) |
 | Other banks | A **CSV** file with Date, Withdrawal and Deposit columns |
 
-**Standard Chartered PDF:** the converter uses `mutool` from [MuPDF](https://mupdf.com/). On a Mac with [Homebrew](https://brew.sh): `brew install mupdf-tools`. Then in the `finance` folder:
+**Standard Chartered PDF:** the converter uses `mutool` from [MuPDF](https://mupdf.com/). On a Mac with [Homebrew](https://brew.sh): `brew install mupdf-tools`. Then in the `hisaab` folder:
 
 ```sh
 npm run sc-pdf -- ~/Downloads/statement.pdf
@@ -213,9 +213,9 @@ The free Kite **Personal** API lets the app read your stock and mutual fund hold
 2. Go to **My Apps → Create New App**. Select the **Personal** (free) type.
 3. Fill in the form:
    - **Zerodha Client ID:** your Zerodha user ID.
-   - **Redirect URL:** your app address + `/api/kite/callback`, for example `https://finance.<your-subdomain>.workers.dev/api/kite/callback`.
+   - **Redirect URL:** your app address + `/api/kite/callback`, for example `https://hisaab.<your-subdomain>.workers.dev/api/kite/callback`.
 4. Save. Copy the **API key** and the **API secret**.
-5. In the `finance` folder, run these two commands. Paste each value when the command asks for it:
+5. In the `hisaab` folder, run these two commands. Paste each value when the command asks for it:
 
    ```sh
    npx wrangler secret put KITE_API_KEY -c wrangler.local.toml
@@ -240,7 +240,7 @@ Reference: [Zerodha: free personal APIs](https://zerodha.com/z-connect/updates/f
 
 ## Update the app
 
-In the `finance` folder:
+In the `hisaab` folder:
 
 ```sh
 git pull

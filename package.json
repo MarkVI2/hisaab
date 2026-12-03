@@ -1,12 +1,12 @@
 {
-  "name": "finance-manager",
+  "name": "hisaab",
   "private": true,
   "type": "module",
   "scripts": {
     "test": "node --test test/",
     "setup": "node scripts/setup.mjs",
     "deploy": "wrangler deploy -c wrangler.local.toml",
-    "dev": "wrangler d1 execute finance --local --file worker/schema.sql -y && wrangler dev",
+    "dev": "wrangler d1 execute hisaab --local --file worker/schema.sql -y && wrangler dev",
     "sc-pdf": "node tools/sc-pdf-to-csv.mjs"
   },
   "devDependencies": {
