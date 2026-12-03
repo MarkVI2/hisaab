@@ -84,6 +84,18 @@ test('a forged Kite callback neither syncs nor cancels a sync you started', asyn
   assert.equal(new URL(real.headers.get('location')).searchParams.get('msg'), 'Sync cancelled. Nothing was changed.', 'the real callback still matched its state');
 });
 
+test('a locked device\'s notice token reads the notification text and nothing else', async () => {
+  const { call, auth } = await server();
+  assert.equal((await call('/api/notice')).status, 401, 'no token, before any notice token is set');
+  assert.equal((await call('/api/notice', { method: 'PUT', token: 'notice-token', body: JSON.stringify({ hash: await C.sha256('x') }) })).status, 401, 'only the passphrase token sets it');
+  assert.equal((await call('/api/notice', { method: 'PUT', token: auth, body: JSON.stringify({ hash: await C.sha256('notice-token') }) })).status, 200);
+  assert.equal((await call('/api/notice', { token: 'notice-token' })).status, 200);
+  assert.equal((await call('/api/notice', { token: auth })).status, 200);
+  assert.equal((await call('/api/notice')).status, 401, 'no token');
+  for (const [path, method] of [['/api/vault', 'GET'], ['/api/vault', 'PUT'], ['/api/inbox', 'GET'], ['/api/inbox', 'DELETE'], ['/api/inbox/token', 'PUT'], ['/api/notice', 'PUT'], ['/api/kite/result', 'DELETE']])
+    assert.equal((await call(path, { method, token: 'notice-token', body: method === 'GET' ? undefined : '{}' })).status, 401, `${method} ${path}`);
+});
+
 test('every API answer and every page carries no-cache / no-sniff / no-framing headers', async () => {
   const { call, auth } = await server();
   for (const r of [await call('/api/salt'), await call('/api/vault', { token: auth }), await call('/api/vault')]) {

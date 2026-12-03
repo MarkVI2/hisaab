@@ -477,3 +477,26 @@ test('merge is last-write-wins per record, tombstones sync', () => {
   assert.equal(m.txns.y.deleted, undefined);
   assert.equal(m.settings.spendPct, 30);
 });
+
+// Pentest regressions: the Shortcut forwards any SMS with "debited" in it, from anyone, so message text is hostile input.
+test('a crafted SMS cannot freeze the parser (it runs on every launch, on every device)', () => {
+  // ponytail: a regression here hangs the run instead of failing it; that is still a visible failure
+  for (const text of [`ICICI Rs 5 debited card ${'x'.repeat(4000)}!`, `ICICI Rs 5 debited card ${'*'.repeat(4000)}!`, `ICICI Rs 5 debited to ${'1a'.repeat(1900)}_`]) {
+    const t0 = performance.now();
+    parseSms(text, '');
+    assert.ok(performance.now() - t0 < 200, text.slice(0, 40));
+  }
+  assert.equal(parseSms('HDFC Bank: Rs 500 spent on Credit Card XX5555 at AMAZON on 01-12-26', '').acct, 'HDFC-CARD5555', 'card numbers still read');
+});
+
+test('a payee named after an Object property ("constructor") is an ordinary payee', () => {
+  const t = parseSms('ICICI Bank Acct XX511 credited with Rs 5000.00 on 01-Dec-26; from constructor. UPI:123456789012', '');
+  assert.equal(t.desc, 'constructor');
+  assert.equal(enrich({ [t.id]: t }, DEFAULTS, {})[0].c, 'Income:Other');
+});
+
+test('an SMS from an ordinary phone number is never a transaction (banks send from headers like AD-ICICIB)', () => {
+  const text = SMS[0][0];
+  for (const from of ['+91 98765 43210', '+919876543210', '09876543210']) assert.equal(parseSms(text, from), null, from);
+  assert.ok(parseSms(text, 'AD-ICICIB') && parseSms(text, ''), 'a bank header, or no sender (pasted by hand), still parses');
+});

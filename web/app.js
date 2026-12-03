@@ -27,8 +27,8 @@ for (const ev of ['pointerdown', 'keydown', 'touchstart']) addEventListener(ev, 
 async function lock() {
   if (!S.encKey) return;
   if (S.doc) await saveLocal(); // unsynced changes stay, encrypted
-  // ponytail: the auth token stays so notifications can fetch their generic text; it opens only ciphertext on the server
-  await kv.set('keys', { authToken: S.authToken });
+  // only the notice token stays (for the service worker's generic notification text): it can't read, change or delete anything
+  await kv.set('keys', { noticeToken: S.noticeToken });
   location.reload(); // drops every decrypted value from memory
 }
 const lockIfIdle = () => S.encKey && Date.now() - lastSeen > lockMs() && lock();
@@ -64,7 +64,7 @@ async function bioSetup() {
 }
 async function bioUnlock() {
   const k = await C.keysFromBits(await C.unwrapBits(await bioPrf(S.bio), S.bio.wrapped));
-  await kv.set('keys', { encKey: k.encKey, authToken: k.authToken });
+  await kv.set('keys', { encKey: k.encKey, authToken: k.authToken, noticeToken: k.noticeToken });
   await kv.set('active', Date.now());
   location.reload();
 }
@@ -238,12 +238,12 @@ const ownAccount = (t, known) => {
   return acct === t.acct ? t : { ...t, acct, id: t.ref ? t.id : idOf({ ...t, acct }) };
 };
 const bankChoices = (L, s) => [...new Set([...L.map(t => t.acct.split('-')[0]).filter(b => b !== 'cash'), s.stipendBank, s.contractBank, s.sipBank, ...BANK_NAMES].filter(Boolean))];
-const bankSelect = (k, l, banks, cur) => `<label>${l}<select name="${k}"><option value="">None / not sure</option>${banks.map(b => `<option value="${b}"${b === cur ? ' selected' : ''}>${esc(BANK_LABEL[b] || b)}</option>`).join('')}</select></label>`;
+const bankSelect = (k, l, banks, cur) => `<label>${l}<select name="${k}"><option value="">None / not sure</option>${banks.map(b => `<option value="${esc(b)}"${b === cur ? ' selected' : ''}>${esc(BANK_LABEL[b] || b)}</option>`).join('')}</select></label>`;
 
 // Learning your income: the payer of your largest repeated non-UPI credits is probably your salary / stipend.
 function incomeGuess(L, s) {
   if (s.stipendMatch) return null;
-  const by = {};
+  const by = Object.create(null); // keyed by payee names: "constructor" must start empty too
   for (const t of L) {
     if (t.dir !== 'cr' || t.amt < 2000 || t.vague || /\bupi\b/i.test(`${t.desc} ${t.raw || ''}`) || /^(Transfer|Lending)$|^Invest:/.test(t.c)) continue;
     const key = merchantKey(t.desc).replace(/[@.]/g, ' ').split(/\s+/).filter(w => w.length > 2 && !/^(neft|imps|rtgs|ltd|pvt|private|limited)$/.test(w)).slice(0, 2).join(' ');
@@ -351,6 +351,7 @@ async function tellServer() {
   const ask = learned.filter(([, v]) => v.friend).map(([k]) => k); // friends: ping for money in and out
   const hash = async ks => (await Promise.all(ks.map(k => C.knownHash(sent.cfg.salt, k)))).sort();
   await put('/known', JSON.stringify({ hashes: await hash(keys), ask: await hash(ask) }));
+  if (S.noticeToken) await put('/notice', JSON.stringify({ hash: await C.sha256(S.noticeToken) }));
 }
 async function enablePush() {
   if (!('PushManager' in window) || !navigator.serviceWorker) throw new Error('On iPhone: add the app to your Home Screen, open it from there, then try again');
@@ -578,7 +579,7 @@ const views = {
       const p = S.prices[h.type + h.code] ?? h.lastPrice, v = p ? p * h.qty : null, c = costOf(h, p);
       if (v != null) { val += v; cost += c; }
       return `<div class="row">${av(h.type === 'mf' ? 'Invest:MF' : 'Invest:Stocks')}<div class="grow"><div>${esc(h.name || S.names[h.type + h.code] || h.code)}</div>
-        <div class="mute">${h.qty} × ${p ? inr2(p) : '…'}${h.src === 'kite' ? ' · Kite' : ` · <a href="#" data-edith="${esc(h.id)}">edit</a> · <a href="#" data-delh="${esc(h.id)}">remove</a>`}</div></div>
+        <div class="mute">${+h.qty} × ${p ? inr2(p) : '…'}${h.src === 'kite' ? ' · Kite' : ` · <a href="#" data-edith="${esc(h.id)}">edit</a> · <a href="#" data-delh="${esc(h.id)}">remove</a>`}</div></div>
         <div class="amt"><div class="n">${v != null ? inr(v) : '…'}</div>${v != null ? `<div class="n ${v < c ? 'neg' : 'pos'}" style="font-size:13px">${v >= c ? '▲' : '▼'} ${inr(Math.abs(v - c))}</div>` : ''}</div></div>`;
     }).join('');
     const bal = balances(list(), S.doc.anchors);
@@ -732,7 +733,7 @@ document.addEventListener('click', async e => {
     S.sheet = { mode: 'html', html: `<p class="q" style="margin-top:0">Edit ${esc(h.name || S.names[h.type + h.code] || h.code)}</p>
       <form data-form="holding"><input type="hidden" name="id" value="${esc(h.id)}"><input type="hidden" name="type" value="${esc(h.type)}"><div class="grid">
       <label>Code<input name="code" value="${esc(h.code)}" required></label>
-      <label>Units<input name="qty" type="number" step="any" min="0" value="${h.qty}" required></label>
+      <label>Units<input name="qty" type="number" step="any" min="0" value="${+h.qty}" required></label>
       <label>Total invested ₹<input name="invested" type="number" step="any" min="0" inputmode="decimal" value="${Math.round(costOf(h, p) * 100) / 100}" required></label></div>
       <button class="btn" style="width:100%">Save</button></form>` };
     renderSheet();
@@ -898,7 +899,7 @@ async function unlock(pass, confirm, setupCode) {
     await kv.set('salt', salt);
   }
   S.doc.settings = withDefaults(S.doc.settings);
-  await kv.set('keys', { encKey: S.encKey, authToken: S.authToken });
+  await kv.set('keys', { encKey: S.encKey, authToken: S.authToken, noticeToken: S.noticeToken });
   lastSeen = Date.now(); await kv.set('active', lastSeen);
   sync();
   await saveLocal();
@@ -925,9 +926,9 @@ async function boot() {
   if (started && /^\d{1,4}$/.test(n)) S.kiteNotice = [true, 'Holdings synced', `${n} holding${n === '1' ? '' : 's'} from Kite`];
   else if (started) { S.kiteNotice = [false, 'Kite sync failed', (back.get('msg') || 'Please try again.').slice(0, 200)]; await kv.set('kiteWaiting', null); }
   if (back.has('kite')) history.replaceState(null, '', location.pathname + location.hash);
-  if (views[location.hash.slice(1)]) { S.tab = location.hash.slice(1); S.wantSort = S.tab === 'txns'; } // opened from a notification
+  if (Object.hasOwn(views, location.hash.slice(1))) { S.tab = location.hash.slice(1); S.wantSort = S.tab === 'txns'; } // opened from a notification
   navigator.serviceWorker?.addEventListener('message', e => { // notification tapped while the app was already running
-    if (!views[e.data?.open]) return;
+    if (!Object.hasOwn(views, String(e.data?.open))) return;
     S.tab = e.data.open; S.wantSort = S.tab === 'txns'; render(); sync();
   });
   navigator.serviceWorker?.register('sw.js');
@@ -936,7 +937,7 @@ async function boot() {
   $('#fab').innerHTML = ic('plus');
   const keys = await kv.get('keys').catch(() => null);
   S.bio = await kv.get('bio').catch(() => null); S.lockMins = await kv.get('lockMins').catch(() => undefined);
-  if (keys?.encKey && Date.now() - ((await kv.get('active')) || 0) > lockMs()) { await kv.set('keys', { authToken: keys.authToken }); keys.encKey = null; }
+  if (keys?.encKey && Date.now() - ((await kv.get('active')) || 0) > lockMs()) { await kv.set('keys', { noticeToken: keys.noticeToken }); keys.encKey = null; }
   if (keys?.encKey) {
     Object.assign(S, keys);
     const local = await kv.get('vault');

@@ -28,6 +28,7 @@ export async function keysFromBits(bits) {
   return {
     encKey: await S.deriveKey(hkdf('vault'), hk, AES, false, ['encrypt', 'decrypt']),
     authToken: b64(await S.deriveBits(hkdf('auth'), hk, 256)),
+    noticeToken: b64(await S.deriveBits(hkdf('notice'), hk, 256)), // kept by a locked device: reads notification text, nothing else
     bits,
   };
 }

@@ -466,19 +466,19 @@ test('lock: passphrase opens this device\'s copy offline; Face ID / Touch ID thr
   S.tab = 'settings'; assert.match(text(views.settings()), /Touch ID|Face ID|biometrics/);
 
   await tap({ act: 'lock' }); await settle();
-  assert.deepEqual(idb.get('keys'), { authToken: k.authToken }, 'locked: no vault key on this device');
+  assert.deepEqual(idb.get('keys'), { noticeToken: k.noticeToken }, 'locked: no vault key, and no token that can change the server copy');
   await tap({ act: 'biounlock' }); await settle();
   const back = idb.get('keys');
   assert.equal(back.authToken, k.authToken);
   assert.equal((await C.decrypt(back.encKey, idb.get('vault').blob)).txns.a.desc, 'Tea', 'the passkey gave back the same vault key');
 
   // idle past the auto-lock time, then the app comes back to the foreground: it locks
-  Object.assign(S, { encKey: back.encKey, authToken: back.authToken });
+  Object.assign(S, { encKey: back.encKey, authToken: back.authToken, noticeToken: back.noticeToken });
   await tap({ act: 'lockmins', mins: '1' });
   assert.equal(idb.get('lockMins'), 1);
   const now = Date.now; Date.now = () => now() + 2 * 60e3;
   try { document.visibilityState = 'visible'; on.visibilitychange(); await settle(); } finally { Date.now = now; document.visibilityState = 'hidden'; }
-  assert.deepEqual(idb.get('keys'), { authToken: k.authToken });
+  assert.deepEqual(idb.get('keys'), { noticeToken: k.noticeToken });
   delete globalThis.PublicKeyCredential; delete navigator.credentials;
 });
 

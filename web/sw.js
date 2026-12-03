@@ -16,14 +16,17 @@ self.addEventListener('fetch', e => {
 });
 
 // Pushes carry no payload; ask the server which notice it is (generic text, no amounts or names).
-const authToken = () => new Promise(res => {
+const noticeToken = () => new Promise(res => {
   const o = indexedDB.open('fm', 1);
-  o.onsuccess = () => { const r = o.result.transaction('kv').objectStore('kv').get('keys'); r.onsuccess = () => res(r.result?.authToken); r.onerror = () => res(null); };
+  o.onsuccess = () => { const r = o.result.transaction('kv').objectStore('kv').get('keys'); r.onsuccess = () => res(r.result?.noticeToken || r.result?.authToken); r.onerror = () => res(null); };
   o.onerror = () => res(null);
 });
 self.addEventListener('push', e => e.waitUntil((async () => {
   let n = { title: 'Hisaab', body: 'Something needs your attention. Tap to open.', tab: 'today', tag: 'fm' };
-  try { n = await (await fetch('/api/notice', { headers: { authorization: 'Bearer ' + (await authToken()) } })).json(); } catch {}
+  try {
+    const r = await fetch('/api/notice', { headers: { authorization: 'Bearer ' + (await noticeToken()) } });
+    if (r.ok) n = await r.json(); // a refused token keeps the generic text (never a notification titled "undefined")
+  } catch {}
   // renotify: a repeat with the same tag (second test, another unsorted payment) must alert again, not silently replace.
   await self.registration.showNotification(n.title, { body: n.body, icon: 'icon.png', tag: n.tag, renotify: true, data: { tab: n.tab } });
 })()));

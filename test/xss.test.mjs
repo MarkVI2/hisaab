@@ -26,9 +26,9 @@ const tx = (id, extra = {}) => [id, { id, date: today, amt: 50, dir: 'dr', acct:
 test('payee names, notes, holdings, settings and unread SMS with HTML in them are shown as text everywhere', async () => {
   S.encKey = (await C.deriveKeys('x'.repeat(12), C.randB64(16))).encKey;
   S.doc = {
-    settings: { ...PROFILE, name: X, incomeName: X, sideIncomeName: X, selfMatch: X, stipendFrom: X },
+    settings: { ...PROFILE, name: X, incomeName: X, sideIncomeName: X, selfMatch: X, stipendFrom: X, stipendBank: X, sipBank: X },
     txns: Object.fromEntries([tx('a'), tx('b', { dir: 'cr', amt: 900 }), tx('c', { c: 'Friends', friend: X }), tx('d', { c: 'Other' })]),
-    holdings: { h: { id: 'h', type: 's', code: X, name: X, qty: 1, avg: 1, updatedAt: 1 }, k: { id: 'k', type: 'mf', code: '1', name: X, src: 'kite', qty: 1, lastPrice: 2, updatedAt: 1 } },
+    holdings: { h: { id: 'h', type: 's', code: X, name: X, qty: X, avg: 1, updatedAt: 1 }, k: { id: 'k', type: 'mf', code: '1', name: X, src: 'kite', qty: 1, lastPrice: 2, updatedAt: 1 } },
     unparsed: { u: { text: X, from: X, at: Date.now(), updatedAt: 1 } },
     learned: { [X]: { cat: 'Food', updatedAt: 1 }, f: { friend: true, name: X, updatedAt: 1 } },
     anchors: { 'ICICI-321': { bal: 10, at: Date.now(), updatedAt: 1 } }, inbox: { token: X },

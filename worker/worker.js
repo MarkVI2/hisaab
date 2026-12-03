@@ -149,6 +149,13 @@ export default {
     // Zerodha sends the browser back here after you log in (no app token on a redirect; the one-time state proves it's yours)
     if (p === '/api/kite/callback') return kiteCallback(env, ctx, db, row, url.searchParams, url.origin);
 
+    // The notice token (all a locked device keeps) opens the generic notification text and nothing else.
+    if (p === '/api/notice' && m === 'GET') {
+      if (!row || !hash || (hash !== row.auth_hash && hash !== (await kvGet(db, 'noticeHash')))) return bad(401, 'unauthorised');
+      const n = (await kvGet(db, 'notice')) || { kind: 'test', n: 1 };
+      return json(NOTICES[n.kind](n.n));
+    }
+
     if (!row || hash !== row.auth_hash) return bad(401, 'unauthorised');
 
     if (p === '/api/kite/start' && m === 'POST') {
@@ -195,7 +202,12 @@ export default {
     }
     if (p === '/api/push/test' && m === 'POST') return json({ sent: await notify(env, 'test') });
     if (p === '/api/debug/inbox') return json(await kvGet(db, 'lastInbox'));
-    if (p === '/api/notice') { const n = (await kvGet(db, 'notice')) || { kind: 'test', n: 1 }; return json(NOTICES[n.kind](n.n)); }
+    if (p === '/api/notice' && m === 'PUT') {
+      const h = (await req.json())?.hash;
+      if (typeof h !== 'string' || h.length !== 44) return bad(400, 'bad token hash');
+      await kvSet(db, 'noticeHash', h);
+      return json({ ok: true });
+    }
     if (p === '/api/known' && m === 'PUT') {
       const b = await req.json();
       await kvSet(db, 'known', (b.hashes || []).slice(0, 20000));

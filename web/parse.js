@@ -17,7 +17,8 @@ const DR2 = /\bpayment of\b|thank you for using\b|\bdone at\b|\btransaction of\b
 // a/c XX1234, Acct XXX123, A/c No **1111, account 123xxxx7655, A/C 2134***12345, A/c X7477
 const ACC = /\b(?:a\/c|acct|account|acc|ac)\.?\s*(?:no\.?\s*)?(?:\d{0,6}[x*]+)?(\d{3,6})\b/i;
 // cards: "Credit Card ending 5667", "card xx5555", "CC 1111": spends go to a card account
-const CARD = /\b(?:card|cc)\b(?:\s*(?:no\.?|ending(?: with)?|xx+|\*+))*\s*[x*]*(\d{4})\b/i;
+// Each mask run ([x*]+) must end at a space or digit, so "card xxxx…x!" can't be split many ways (that backtracked for ever).
+const CARD = /\b(?:card|cc)\b(?:\s*(?:no\.?|ending(?: with)?|[x*]+(?=[\s\d])))*\s*(\d{4})\b/i;
 const REF = /\bupi[\/:\s-]*(?:rev[\/:\s-]*)?(?:ref(?:erence)?\.?\s*(?:no\.?)?\s*:?\s*)?(\d{12})\b|\bref(?:erence)?\.?\s*(?:no\.?)?\s*:?\s*(\d{12})\b/i;
 // "Avl Bal Rs 1.13", "AvlBal:Rs1234.56", "Bal INR 1,234.56", "CLR BAL 1800.63CR", "Final balance is Rs." (never a card's "Avl Lmt")
 const BAL = /\b(?:(?:avl|avail(?:able)?|clr|current|final)\.?\s*)?bal(?:ance)?\b\.?(?:\s*is)?\s*:?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?)/i;
@@ -90,7 +91,11 @@ export const idOf = t => (t.ref ? `upi:${t.ref}:${t.dir}` : `h:${t.acct}|${t.dat
 // OTPs, collect requests, mandate notices, balance-only alerts: not transactions
 export const isNoise = text => { const s = String(text).normalize('NFKC'); return SKIP.test(s) || (BAL_ONLY.test(s) && !DR.test(s) && !CR.test(s)); };
 
+// Banks send from registered headers (AX-HDFCBK); an ordinary phone number writing "debited" is a scam or a prank, and
+// the Shortcut forwards any SMS with that word. Such a message stays in Unrecognised and never becomes a transaction.
+const PHONE = /^\+?[\d\s()-]{10,}$/;
 export function parseSms(text, from = '', at = Date.now()) {
+  if (PHONE.test(String(from ?? '').trim())) return null;
   const s = String(text).normalize('NFKC').replace(/\s+/g, ' ').trim(); // NFKC: 𝗌𝗉𝖾𝗇𝗍 (styled letters some banks use) → spent
   const amt = s.match(AMT), bank = bankOf(s, from);
   let dr = s.search(DR), cr = s.search(CR);
@@ -284,7 +289,8 @@ const fits = (c, t) => TWO_WAY.has(c) || c.startsWith('Invest:') || c.startsWith
 // Entries are { cat } for shops and services, { friend: true } for people you lend to / split with.
 export function taught(t, learned = {}) {
   const key = merchantKey(t.desc);
-  let l = learned[key] ?? (key.length >= 8 ? Object.entries(learned).find(([k, v]) => !v.deleted && k.length >= 8 && (k.startsWith(key) || key.startsWith(k)))?.[1] : undefined);
+  // own keys only: a payee called "constructor" must not find Object.prototype's
+  let l = (Object.hasOwn(learned, key) ? learned[key] : undefined) ?? (key.length >= 8 ? Object.entries(learned).find(([k, v]) => !v.deleted && k.length >= 8 && (k.startsWith(key) || key.startsWith(k)))?.[1] : undefined);
   if (l?.cat === 'Friends') l = { ...l, friend: true }; // briefly a category; now a property of the payee
   return l && !l.deleted ? l : null;
 }
