@@ -1,4 +1,4 @@
-# Finance: know where your money goes and how much you can spend today
+# Finance: track spending, investments and your daily allowance in one private app
 
 **Private, self-hosted personal finance management app for Indians.**
 
