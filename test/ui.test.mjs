@@ -398,6 +398,18 @@ test('Kite: synced holdings show with Kite prices and replace the previous sync;
   assert.ok(views.invest().includes('data-delh="m"') && !views.invest().includes('data-delh="kite:'), 'only hand-added holdings can be removed by hand');
 });
 
+test('result card: green for success, red for errors, with a 10-second bar; tap closes it', async () => {
+  await fresh([]);
+  app.notice(true, 'Holdings synced', '12 holdings from Kite');
+  let h = nodes['#notice'].innerHTML;
+  assert.ok(h.includes('notice ok') && h.includes('animation-duration:10000ms') && h.includes('data-act="noticeclose"'));
+  assert.match(text(h), /Holdings synced 12 holdings from Kite/);
+  await tap({ act: 'noticeclose' });
+  assert.equal(nodes['#notice'].innerHTML, '');
+  app.notice(false, 'Kite sync failed', 'That sync link expired.');
+  assert.ok(nodes['#notice'].innerHTML.includes('notice bad'));
+});
+
 test('every screen renders without undefined / NaN', async () => {
   await fresh([tx('a', today, 120, 'dr', 'Go Grab'), tx('b', today, 13333, 'cr', 'NEFT ACME', { acct: 'SC-4567' })]);
   for (const v of Object.keys(views)) assert.doesNotMatch(views[v](), /undefined|NaN|\[object/, v);

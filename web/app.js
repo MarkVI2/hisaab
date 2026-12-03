@@ -91,6 +91,7 @@ async function syncNow() {
   if (syncing || !S.encKey || !navigator.onLine) return;
   syncing = true;
   const before = S.ver, fresh = [];
+  let kiteSaved = null;
   try {
     const pull = async () => {
       const v = await (await api('/vault')).json();
@@ -111,11 +112,12 @@ async function syncNow() {
       const { sealed } = await (await api('/kite/result')).json();
       if (sealed) {
         const k = await C.open(S.doc.inbox.priv, sealed);
-        S.doc.holdings = mergeKite(S.doc.holdings, k, k.at);
-        S.dirty = true; view = null; S.prices = {};
-        await kv.set('kiteWaiting', null);
-        status(`Synced ${k.stocks.length + k.mf.length} holdings from Kite`);
-        if (S.tab === 'invest') loadPrices();
+        // apply once (a retried delivery carries the same timestamp); the server copy is cleared only after the vault is saved
+        if (!Object.values(S.doc.holdings).some(h => h.src === 'kite' && h.updatedAt === k.at)) {
+          S.doc.holdings = mergeKite(S.doc.holdings, k, k.at);
+          S.dirty = true; view = null; S.prices = {};
+        }
+        kiteSaved = k;
       }
     }
     for (let i = 0; S.dirty; i++) {
@@ -127,6 +129,11 @@ async function syncNow() {
     if (inbox.length) await api('/inbox?upto=' + inbox.at(-1).id, { method: 'DELETE' });
     await tellServer();
     await saveLocal();
+    if (kiteSaved) { // holdings are in the vault now: let the server forget them
+      await api('/kite/result', { method: 'DELETE' });
+      await kv.set('kiteWaiting', null);
+      if (S.tab === 'invest') loadPrices();
+    }
     S.lastSync = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
     status('');
   } catch (e) {
@@ -655,6 +662,7 @@ document.addEventListener('click', async e => {
   else if (d.act === 'token') { await navigator.clipboard.writeText(S.doc.inbox.token); status('Inbox token copied'); }
   else if (d.act === 'sync') sync();
   else if (d.act === 'sheetclose') closeSheet();
+  else if (d.act === 'noticeclose') { clearTimeout(notice.t); $('#notice').innerHTML = ''; }
   else if (d.act === 'sheetskip') { S.sheet.ids.shift(); S.sheet.whatFor = null; renderSheet(); }
   else if (d.act === 'add') openAdd();
   else if (d.act === 'kite') {
@@ -790,7 +798,24 @@ async function unlock(pass, confirm, setupCode) {
   render();
 }
 
+function notice(ok, title, msg, ms = 10000) {
+  const box = $('#notice');
+  box.innerHTML = `<div class="notice-wrap" data-act="noticeclose" role="status"><div class="notice ${ok ? 'ok' : 'bad'}">
+    <div class="nicon">${ic(ok ? 'check' : 'alert')}</div><p class="ntitle">${esc(title)}</p><p>${esc(msg)}</p>
+    <div class="nbar"><i style="animation-duration:${ms}ms"></i></div></div></div>`;
+  haptic?.();
+  clearTimeout(notice.t);
+  notice.t = setTimeout(() => (box.innerHTML = ''), ms);
+}
+
 async function boot() {
+  // back from Zerodha's login: show the result over the Invest screen, then tidy the address
+  const back = new URLSearchParams(location.search);
+  if (back.has('kite')) {
+    const n = back.get('kite');
+    S.kiteNotice = n === 'error' ? [false, 'Kite sync failed', back.get('msg') || 'Please try again.'] : [true, 'Holdings synced', `${n} holding${n === '1' ? '' : 's'} from Kite`];
+    history.replaceState(null, '', location.pathname + location.hash);
+  }
   if (views[location.hash.slice(1)]) { S.tab = location.hash.slice(1); S.wantSort = S.tab === 'txns'; } // opened from a notification
   navigator.serviceWorker?.addEventListener('message', e => { // notification tapped while the app was already running
     if (!views[e.data?.open]) return;
@@ -810,6 +835,7 @@ async function boot() {
       Object.assign(S, { ver: local.ver, dirty: local.dirty });
       if (recheckUnparsed()) saveLocal();
       render();
+      if (S.kiteNotice) { notice(...S.kiteNotice); S.kiteNotice = null; }
       return sync();
     }
   }
@@ -887,4 +913,4 @@ setInterval(() => { checkDay(); if (document.visibilityState === 'visible') sync
 boot().catch(e => status(e.message));
 
 // For test/ui.test.mjs: drives the real handlers without a browser.
-export const __test = { S, views, list, renderSheet, recheckUnparsed, renderAll: () => render(), reset: () => (view = null) };
+export const __test = { S, views, list, renderSheet, recheckUnparsed, notice, renderAll: () => render(), reset: () => (view = null) };
