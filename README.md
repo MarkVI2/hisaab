@@ -12,24 +12,11 @@ Oh, and if you have recurring payments, it reminds you to keep enough balance in
 
 ## Features
 
-- **Daily allowance.** You spend a percentage of the income that you received last month. You invest the remainder.
-- **Transactions.** An iPhone Shortcut sends each bank SMS to the app. You can also import statements, paste an SMS, or add cash.
-- **Categories.** The app knows common Indian merchants. It remembers the category that you give a payee. For friends, it asks about each payment.
-- **Special cases.** The app identifies self-transfers, lending, refunds, cash, and money that passes through your account for another person.
-- **Investments.** The app syncs holdings from Zerodha Kite. Prices come from Yahoo Finance and AMFI.
-- **Notifications.** The app tells you when a payment needs a category. It also tells you when your SIP account does not have sufficient money.
-
-## Data protection
-
-- The app makes a key from your passphrase (PBKDF2, then AES-256-GCM). The key stays on your devices.
-- Your server keeps only encrypted data. It cannot read your transactions.
-- Your server seals each SMS for your devices when it receives the SMS.
-- Notifications contain no amounts and no names.
-- The app locks after 5 minutes without a tap (Settings → Data & security → Auto-lock). When it is locked, the device keeps only encrypted data.
-- You can unlock with Face ID, Touch ID or Windows Hello instead of the passphrase. A passkey on the device protects the key. This needs a browser with the WebAuthn PRF extension (iOS 18 or later, Safari 18 or later, current Chrome).
-- Only this app's own scripts run on its pages (Content Security Policy), and no other site can frame it.
-- If your Bank SMS token leaks, replace it in Settings → Bank SMS. The old token stops working immediately. A leaked token can add at most 500 messages before the app collects them.
-- **You cannot reset the passphrase.** If you forget it, you lose your data. Download a backup from Settings → Data & security.
+- **Daily allowance** from a percentage of last month's income. The remainder goes to investments.
+- **Automatic tracking** from bank SMS (iPhone Shortcut), statements, or entries you add.
+- **Auto-tagging** of Indian merchants. The app remembers your payees and asks about payments to friends.
+- **Investments** from Zerodha Kite, with live prices.
+- **Reminders** when a payment needs a category, or your SIP account is low.
 
 ## Setup
 
@@ -37,17 +24,10 @@ Refer to the step-by-step [setup guide](SETUP.md).
 
 ## Budget rules
 
-- Your main income from last month sets this month's budget. Income that arrives on day 1 to 5 counts for that month.
-- You can spend a percentage of that income (30% by default). The app divides the remainder of the budget by the days left in the month.
-- The invest pool is the rest of your main income plus all side income. A fixed amount goes to mutual funds first. Then a percentage goes to stocks. The remainder goes to an emergency fund.
-- These items are not spending and not income:
-  - self-transfers
-  - lending
-  - pass-through money
-  - investments
-  - refunds
-  - dividends and interest
-- A cash withdrawal is spending. When you deposit your own cash, it decreases your cash spending.
+- Last month's main income sets this month's budget (income on day 1 to 5 counts for that month).
+- You spend a percentage of it (30% by default), divided over the days left in the month.
+- The rest, plus side income, goes to mutual funds, then stocks, then an emergency fund.
+- Self-transfers, lending, refunds, investments and dividends are not spending.
 
 ## Banks
 
@@ -55,6 +35,12 @@ Refer to the step-by-step [setup guide](SETUP.md).
 - **Known by SMS sender ID:** approximately 45 other Indian banks, cards and wallets.
 - **Unknown messages:** the app keeps them in Settings → Unrecognised messages.
 - **To add a bank:** add a line to `BANKS` in `web/parse.js`. Add an example with fake data to `test/parse.test.mjs`. Run `npm test`.
+
+## Data protection
+
+- Your passphrase makes the encryption key (PBKDF2, AES-256-GCM). The key stays on your devices; your server sees only encrypted data.
+- The app auto-locks, and can unlock with Face ID, Touch ID or Windows Hello.
+- **You cannot reset the passphrase.** If you forget it, you lose your data. Keep a backup (Settings → Data & security).
 
 ## Development
 
