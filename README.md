@@ -33,6 +33,8 @@ Oh, and if you have recurring payments, it reminds you to keep enough balance in
 
 ## Install
 
+**New here? Follow the step-by-step [setup guide](SETUP.md).** It includes all the links. The summary is below.
+
 You need Node.js 20 or later, git, and a free Cloudflare account.
 
 ```sh
