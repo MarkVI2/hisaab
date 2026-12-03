@@ -180,11 +180,12 @@ const passCard = L => {
   const p = passThroughs(L, S.doc.settings.notPass || [])[0];
   if (!p) return '';
   const inTotal = p.ins.reduce((a, c) => a + c.amt, 0), from = p.ins.length > 1 ? `${p.ins.length} credits` : esc(p.ins[0].desc);
-  return `<div class="insight">${ic('swap')} ${inr2(inTotal)} came in (${from}${p.ins[0].date === p.out.date ? ', same day' : `, ${day(p.ins[0].date)}`}) and ${inr2(p.out.amt)} went to <b>${esc(p.out.desc)}</b>.
-    Was it someone else's money passing through? Then it's not your spending or income.
-    <div style="display:flex;gap:8px;margin-top:8px"><button class="btn" style="margin:0;flex:1" data-pass="yes" data-id="${esc(p.out.id)}">Yes, pass-through</button>
-    <button class="btn ghost" style="margin:0;flex:1" data-pass="no" data-id="${esc(p.out.id)}">No</button></div></div>`;
+  return `<div class="insight"><a href="#" class="cardlink" data-act="passview" data-id="${esc(p.out.id)}">${ic('swap')} ${inr2(inTotal)} came in (${from}${p.ins[0].date === p.out.date ? ', same day' : `, ${day(p.ins[0].date)}`}) and ${inr2(p.out.amt)} went to <b>${esc(p.out.desc)}</b>.
+    Was it someone else's money passing through? Then it's not your spending or income. <span class="more">See the transactions ${ic('chev-r')}</span></a>
+    ${passButtons(p)}</div>`;
 };
+const passButtons = p => `<div style="display:flex;gap:8px;margin-top:8px"><button class="btn" style="margin:0;flex:1" data-pass="yes" data-id="${esc(p.out.id)}">Yes, pass-through</button>
+    <button class="btn ghost" style="margin:0;flex:1" data-pass="no" data-id="${esc(p.out.id)}">No</button></div>`;
 const incomeCard = (L, s) => { const g = incomeGuess(L, s); return g ? `<div class="insight">${ic('bulb')} Is <b>${esc(g.last.desc)}</b> your ${esc(lc(incomeName()))}? ${inr2(g.last.amt)} on ${day(g.last.date)}${g.months.size > 1 ? `, ${g.months.size} months so far` : ''}.
   <div style="display:flex;gap:8px;margin-top:8px"><button class="btn" style="margin:0;flex:1" data-income="yes" data-key="${esc(g.key)}" data-bank="${esc(g.last.acct.split('-')[0])}">Yes</button><button class="btn ghost" style="margin:0;flex:1" data-income="no" data-key="${esc(g.key)}">No</button></div></div>` : ''; };
 
@@ -357,6 +358,14 @@ function renderSheet() {
   const sh = S.sheet, box = $('#sheet');
   if (!sh) return (box.innerHTML = '');
   if (sh.mode === 'add') return (box.innerHTML = sheetWrap('Add a transaction', addBody(sh.form)));
+  if (sh.mode === 'pass') {
+    const p = passThroughs(list(), S.doc.settings.notPass || []).find(x => x.out.id === sh.id);
+    if (!p) return closeSheet();
+    return (box.innerHTML = sheetWrap('Money in and out', `<p class="q" style="margin-top:0">Money in and out</p>
+      <h2 class="gh">Came in · ${inr2(p.ins.reduce((a, c) => a + c.amt, 0))}</h2>${p.ins.map(t => txRow(t)).join('')}
+      <h2 class="gh">Went out · ${inr2(p.out.amt)}</h2>${txRow(p.out)}
+      <p class="mute hint">Tap one to see the bank's message. Pass-through = someone else's money: it then isn't your spending or income.</p>${passButtons(p)}`));
+  }
   const id = sh.mode === 'sort' ? sh.ids[0] : sh.id, t = id && list().find(x => x.id === id);
   if (!t) return closeSheet();
   box.innerHTML = sheetWrap(sh.mode === 'sort' ? 'Sort a payment' : 'Payment', payBody(t, sh));
@@ -616,11 +625,13 @@ document.addEventListener('click', async e => {
   else if (d.open) openDetail(d.open);
   else if (d.day) { S.selDay = d.day; render(); }
   else if (d.income === 'yes') saveSettings({ stipendMatch: d.key, ...(d.bank && d.bank !== 'cash' ? { stipendBank: d.bank } : {}) });
+  else if (d.act === 'passview') { S.sheet = { mode: 'pass', id: d.id }; renderSheet(); }
   else if (d.pass === 'yes') {
+    if (S.sheet?.mode === 'pass') closeSheet();
     const p = passThroughs(list(), S.doc.settings.notPass || []).find(x => x.out.id === d.id);
     if (p) { change(doc => [p.out, ...p.ins].forEach(t => Object.assign(doc.txns[t.id], { cat: 'Pass-through', updatedAt: now }))); status(`Pass-through: ${inr2(p.out.amt)} is no longer spending`); }
   }
-  else if (d.pass === 'no') saveSettings({ notPass: [...(S.doc.settings.notPass || []), d.id] });
+  else if (d.pass === 'no') (S.sheet?.mode === 'pass' && closeSheet(), saveSettings({ notPass: [...(S.doc.settings.notPass || []), d.id] }));
   else if (d.income === 'no') saveSettings({ notIncome: [...(S.doc.settings.notIncome || []), d.key] });
   else if (d.act === 'obback') { S.ob = Math.max(0, (S.ob ?? 0) - 1); render(); }
   else if (d.act === 'obskip') { saveSettings({ onboarded: true }); S.ob = 0; render(); }

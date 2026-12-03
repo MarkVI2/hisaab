@@ -341,6 +341,17 @@ test('pass-through: the card asks once; Yes takes the money out of spending, No 
   assert.match(text(views.txns()), /Spent ₹0/);
   assert.doesNotMatch(text(views.today()), /came in/);
   await fresh(mk());
+  assert.ok(views.today().includes('data-act="passview"'), 'the message is tappable');
+  await tap({ act: 'passview', id: 'o' });
+  assert.match(text(sheet()), /Came in · ₹3,000.00\/- .* Went out · ₹3,000.00\/- .*JOHN SMITH/);
+  assert.ok(['c1', 'c2', 'o'].every(id => sheet().includes(`data-open="${id}"`)), 'each leg opens its details');
+  await tap({ open: 'c1' }, true);
+  assert.equal(S.sheet.mode, 'detail');
+  await tap({ act: 'passview', id: 'o' });
+  await tap({ pass: 'yes', id: 'o' }, true);
+  assert.equal(S.sheet, null, 'answering in the sheet closes it');
+  assert.equal(list().find(t => t.id === 'o').c, 'Pass-through');
+  await fresh(mk());
   await tap({ pass: 'no', id: 'o' });
   assert.doesNotMatch(text(views.txns()), /came in/);
   assert.equal(list().find(t => t.id === 'o').c, 'Gifts', 'No leaves things as they were');

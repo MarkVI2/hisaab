@@ -438,6 +438,17 @@ test('refunds: a failed vend paid back by the same payee cancels the spend; part
   assert.equal(passThroughs(L).length, 0, 'money back from the same payee is never "pass-through"');
 });
 
+test('funding one account from another to pay for something: the transfer is not spending, the purchase counts once', () => {
+  const sms = [
+    ['Your a/c XX4567 is debited for Rs. 500.00 on 03-12-2026 10:00 and credited to a/c XX1321 (UPI Ref no 600000000401).Plz call 18002586465 if not done by you.', 'VM-SCBANK'],
+    ['Dear Customer, Acct XX321 is credited with Rs 500.00 on 03-Dec-26 from JOHN DOE. UPI:600000000402-ICICI Bank.', 'ICICIT'],
+    ['ICICI Bank Acct XX321 debited for Rs 500.00 on 03-Dec-26; SWIGGY credited. UPI:600000000403. Call 18002662 for dispute.', 'ICICIT'],
+  ].map(([m, from]) => parseSms(m, from));
+  const L = enrich(Object.fromEntries(sms.map(t => [t.id, t])), { ...DEFAULTS, selfMatch: 'john doe' });
+  assert.deepEqual(L.map(t => [t.acct, t.dir, t.c]).sort(), [['ICICI-321', 'cr', 'Transfer'], ['ICICI-321', 'dr', 'Food'], ['SC-4567', 'dr', 'Transfer']]);
+  assert.equal(summary(L, DEFAULTS, '2026-12-04').spentBefore, 500, 'counted once');
+});
+
 test('merge is last-write-wins per record, tombstones sync', () => {
   const a = { txns: { x: { updatedAt: 1, cat: 'Food' }, y: { updatedAt: 5 } }, holdings: {}, settings: { updatedAt: 2, spendPct: 30 } };
   const b = { txns: { x: { updatedAt: 3, cat: 'Bills' }, y: { updatedAt: 4, deleted: true } }, settings: { updatedAt: 1 } };
