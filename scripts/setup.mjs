@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // Self-host in one command on your own free Cloudflare account: database + tables + one-time setup code + deploy.
 //   npx wrangler login        (once)
-//   npm run setup [name]      (name defaults to "hisaab"; safe to run again)
+//   npm run setup [name]      (name defaults to "hisaabdaar"; safe to run again)
 // Your database id and setup code go into wrangler.local.toml, which is git-ignored.
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 
-const name = (process.argv[2] || 'hisaab').toLowerCase().replace(/[^a-z0-9-]/g, '-');
+const name = (process.argv[2] || 'hisaabdaar').toLowerCase().replace(/[^a-z0-9-]/g, '-');
 const LOCAL = 'wrangler.local.toml';
 const run = args => execFileSync('npx', ['wrangler', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 const step = msg => console.log(`\n▸ ${msg}`);

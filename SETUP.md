@@ -53,8 +53,8 @@ Reference: [workers.dev subdomain](https://developers.cloudflare.com/workers/con
 In a terminal:
 
 ```sh
-git clone https://github.com/MarkVI2/hisaab.git
-cd hisaab
+git clone https://github.com/MarkVI2/hisaabdaar.git
+cd hisaabdaar
 npm install
 npx wrangler login
 npm run setup
@@ -64,13 +64,13 @@ npm run setup
 - `npm run setup` creates the database, deploys the app, and shows two values:
 
 ```
-Your app:    https://hisaab.<your-subdomain>.workers.dev
+Your app:    https://hisaabdaar.<your-subdomain>.workers.dev
 Setup code:  xxxx-xxxx-xxxx
 ```
 
 Write down the app address. You need the setup code in step 4.
 
-If you lose the setup code, it is in the file `wrangler.local.toml` in the `hisaab` folder (the line `SETUP_CODE = "…"`). Do not share or commit this file. It is git-ignored.
+If you lose the setup code, it is in the file `wrangler.local.toml` in the `hisaabdaar` folder (the line `SETUP_CODE = "…"`). Do not share or commit this file. It is git-ignored.
 
 If you get the message "needs a workers.dev subdomain", do step 2.3. Then run `npm run setup` again. You can run `npm run setup` again safely.
 
@@ -141,7 +141,7 @@ Your passphrase continues to work. In the same section, you can set **Auto-lock*
 
 This needs iOS 18 or later, Safari 18 or later on Mac, or a current version of Chrome.
 
-To remove it: tap **Turn off**. Then delete the passkey named "Hisaab" (or "Finance", if you set it up before the app was renamed) in the **Passwords** app.
+To remove it: tap **Turn off**. Then delete the passkey named "Hisaabdaar" (or "Hisaab" or "Finance", if you set it up before the app was renamed) in the **Passwords** app.
 
 ## 8. Send bank SMS to the app (iPhone, optional)
 
@@ -189,7 +189,7 @@ The app tells you when a payment needs a category, and the day before your SIP i
 2. Go to **Settings → Notifications** and tap **Turn on**. Allow notifications.
 3. Tap **Send a test** to make sure that they work.
 
-Do this on each device. If you blocked notifications, allow them again in iPhone **Settings → Notifications → Hisaab**.
+Do this on each device. If you blocked notifications, allow them again in iPhone **Settings → Notifications → Hisaabdaar**.
 
 Reference: [WebKit: Web Push for web apps on iOS](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/).
 
@@ -204,7 +204,7 @@ The SMS automation sends only new payments. To add old months, import a statemen
 | Standard Chartered (PDF only) | Convert it on your computer first (see below) |
 | Other banks | A **CSV** file with Date, Withdrawal and Deposit columns |
 
-**Standard Chartered PDF:** the converter uses `mutool` from [MuPDF](https://mupdf.com/). On a Mac with [Homebrew](https://brew.sh): `brew install mupdf-tools`. Then in the `hisaab` folder:
+**Standard Chartered PDF:** the converter uses `mutool` from [MuPDF](https://mupdf.com/). On a Mac with [Homebrew](https://brew.sh): `brew install mupdf-tools`. Then in the `hisaabdaar` folder:
 
 ```sh
 npm run sc-pdf -- ~/Downloads/statement.pdf
@@ -220,9 +220,9 @@ The free Kite **Personal** API lets the app read your stock and mutual fund hold
 2. Go to **My Apps → Create New App**. Select the **Personal** (free) type.
 3. Fill in the form:
    - **Zerodha Client ID:** your Zerodha user ID.
-   - **Redirect URL:** your app address + `/api/kite/callback`, for example `https://hisaab.<your-subdomain>.workers.dev/api/kite/callback`.
+   - **Redirect URL:** your app address + `/api/kite/callback`, for example `https://hisaabdaar.<your-subdomain>.workers.dev/api/kite/callback`.
 4. Save. Copy the **API key** and the **API secret**.
-5. In the `hisaab` folder, run these two commands. Paste each value when the command asks for it:
+5. In the `hisaabdaar` folder, run these two commands. Paste each value when the command asks for it:
 
    ```sh
    npx wrangler secret put KITE_API_KEY -c wrangler.local.toml
@@ -247,7 +247,7 @@ Reference: [Zerodha: free personal APIs](https://zerodha.com/z-connect/updates/f
 
 ## Update the app
 
-In the `hisaab` folder:
+In the `hisaabdaar` folder:
 
 ```sh
 git pull

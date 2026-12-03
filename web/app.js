@@ -50,7 +50,7 @@ async function bioSetup() {
   let b = S.bio;
   if (!b) {
     const salt = rnd(32);
-    const c = await navigator.credentials.create({ publicKey: { rp: { name: 'Hisaab' }, user: { id: rnd(16), name: 'Hisaab', displayName: 'Hisaab' },
+    const c = await navigator.credentials.create({ publicKey: { rp: { name: 'Hisaabdaar' }, user: { id: rnd(16), name: 'Hisaabdaar', displayName: 'Hisaabdaar' },
       challenge: rnd(32), pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }], timeout: 60e3,
       authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'preferred', userVerification: 'required' }, extensions: { prf: { eval: { first: salt } } } } });
     const prf = c.getClientExtensionResults().prf;
@@ -689,7 +689,7 @@ const views = {
         <p class="mute hint">Checked before the built-in Indian merchant list. Categories: ${CATS.filter(c => !c.startsWith('Income')).map(nice).join(', ')}.</p>${save}</form>`))
     + group('Notifications', row('bulb', 'This device', { granted: 'On', denied: 'Blocked', default: 'Off', unsupported: 'Home Screen app only' }[perm],
         `<p class="mute">Payments that need a category, and the SIP top-up reminder.</p>
-        ${perm === 'denied' ? '<p class="mute hint">Blocked: allow them in iPhone Settings → Notifications → Hisaab.</p>' : ''}
+        ${perm === 'denied' ? '<p class="mute hint">Blocked: allow them in iPhone Settings → Notifications → Hisaabdaar.</p>' : ''}
         <div style="display:flex;gap:8px"><button class="btn" data-act="push" style="flex:1">${perm === 'granted' ? 'Re-register' : 'Turn on'}</button><button class="btn ghost" data-act="pushtest" style="flex:1">Send a test</button></div>`, perm !== 'granted'))
     + group('Bank SMS', row('phone', 'iPhone Shortcut', 'Setup', `<ol class="steps"><li>Shortcuts → Automation → <b>+</b> → Message. Message Contains <code>debited</code>, Run Immediately.</li>
         <li>Action <b>Get Contents of URL</b>: Method POST, this URL: <button class="link" data-act="copyurl">Copy URL</button></li>
@@ -831,7 +831,7 @@ document.addEventListener('click', async e => {
   else if (d.act === 'forget') { await kv.clear(); location.reload(); }
   else if (d.act === 'lockmins') { S.lockMins = +d.mins; await kv.set('lockMins', S.lockMins); render(); }
   else if (d.act === 'bio') bioSetup().catch(err => status(err.name === 'NotAllowedError' ? 'Cancelled' : err.message));
-  else if (d.act === 'biooff') { await kv.set('bio', (S.bio = null)); render(); status('Turned off. You can also delete the "Hisaab" passkey in the Passwords app.'); }
+  else if (d.act === 'biooff') { await kv.set('bio', (S.bio = null)); render(); status('Turned off. You can also delete the "Hisaabdaar" passkey in the Passwords app.'); }
   else if (d.act === 'phrase') makePhrase().catch(err => status(err.message));
   else if (d.act === 'recoverform') { app.innerHTML = recoverForm(); status(''); }
   else if (d.act === 'relock') location.reload();

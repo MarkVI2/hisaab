@@ -1,11 +1,11 @@
-name = "hisaab"
+name = "hisaabdaar"
 main = "worker/worker.js"
 compatibility_date = "2025-11-01"
 assets = { directory = "web" }
 
 [[d1_databases]]
 binding = "DB"
-database_name = "hisaab"
+database_name = "hisaabdaar"
 database_id = "set-by-npm-run-setup" # npm run setup writes your real id into wrangler.local.toml
 
 [triggers]

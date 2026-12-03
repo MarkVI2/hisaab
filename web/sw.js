@@ -22,7 +22,7 @@ const noticeToken = () => new Promise(res => {
   o.onerror = () => res(null);
 });
 self.addEventListener('push', e => e.waitUntil((async () => {
-  let n = { title: 'Hisaab', body: 'Something needs your attention. Tap to open.', tab: 'today', tag: 'fm' };
+  let n = { title: 'Hisaabdaar', body: 'Something needs your attention. Tap to open.', tab: 'today', tag: 'fm' };
   try {
     const token = await noticeToken(); // none: don't ask (a wrong token would use up a try for this network)
     const r = token && (await fetch('/api/notice', { headers: { authorization: 'Bearer ' + token } }));

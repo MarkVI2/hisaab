@@ -1,6 +1,10 @@
-# Hisaab: track spending, investments and your daily allowance in one private app
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="brand/wordmark-dark.png"><img src="brand/wordmark-light.png" width="360" alt="Hisaabdaar, हिसाबदार"></picture></p>
+
+# Hisaabdaar (हिसाबदार): track spending, investments and your daily allowance in one private app
 
 **Private, self-hosted personal finance management app for Indians.**
+
+*Hisaabdaar* (हिसाबदार) means "the one who keeps the accounts".
 
 My money was being drained and I had no idea what exactly was hogging my finances. After a lot of research, I never found an app tailored to my needs. So one evening I got bored and, with the power of Claude, built one: private, self-hosted, encrypted, and accessible by nobody but me. It tracks all of my finances: investments, income and expenses. On top of that, based on the rules I set, it calculates how much I am allowed to spend per day and per month.
 
@@ -65,6 +69,7 @@ npm run dev     # local server at http://localhost:8787
 | `worker/` | The server and the database schema |
 | `scripts/` | `npm run setup` |
 | `tools/` | Standard Chartered PDF converter |
+| `brand/` | Logo, wordmark, social preview and the [brand guide](brand/BRAND.md) |
 | `test/` | Tests. `profile.mjs` is an example user setup. |
 
 ## Contributions
