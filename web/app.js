@@ -40,7 +40,8 @@ const slot = c => CAT[c]?.[1] ?? 0;
 const col = c => `--c:var(--c${slot(c)})`;
 const av = (c, name) => `<div class="av" style="${col(c)}">${name ? ic(name) : icon(c)}</div>`;
 // What you call your incomes (Salary, Stipend…) comes from your settings.
-const incomeName = () => S.doc?.settings?.incomeName || 'Salary', sideName = () => S.doc?.settings?.sideIncomeName || 'Freelance';
+const plain = s => String(s).replace(/[<>"'&]/g, ''); // names you type are placed inside HTML in many places
+const incomeName = () => plain(S.doc?.settings?.incomeName || 'Salary'), sideName = () => plain(S.doc?.settings?.sideIncomeName || 'Freelance');
 const lc = x => x.toLowerCase();
 const nice = c => (c === 'Transfer' ? 'Self-transfer' : c === 'Income:Stipend' ? incomeName() : c === 'Income:Contract' ? sideName() : c.replace(/^(Invest|Income):/, ''));
 const BANK_LABEL = { ICICI: 'ICICI Bank', SC: 'Standard Chartered', HDFC: 'HDFC Bank', SBI: 'State Bank of India', AXIS: 'Axis Bank', KOTAK: 'Kotak Mahindra',
@@ -587,7 +588,8 @@ const views = {
         <li>Action <b>Get Contents of URL</b>: Method POST, this URL: <button class="link" data-act="copyurl">Copy URL</button></li>
         <li>Header <code>Authorization</code> = <code>Bearer </code> + your token: <button class="link" data-act="token">Copy token</button></li>
         <li>Request Body JSON: <code>text</code> = Shortcut Input → Content, <code>from</code> = Sender.</li>
-        <li>Repeat with <code>credited</code>. Turn off "Notify When Run".</li></ol>`)
+        <li>Repeat with <code>credited</code>. Turn off "Notify When Run".</li></ol>
+        <p class="mute hint">Think someone else has your token? <button class="link" data-act="newtoken">Replace it</button>. The old one stops working at once; paste the new one into both automations.</p>`)
       + (un.length ? row('alert', 'Unrecognised messages', `${un.length}`, un.map(([k, u]) => `<div class="row"><div class="grow" style="white-space:normal"><div class="mute">${esc(u.from)}</div>
         <div class="raw">${esc(u.text)}</div></div><button class="link" data-dun="${esc(k)}">Dismiss</button></div>`).join('') + '<p class="mute hint">Send these to me to teach the app the format.</p>', true) : ''))
     + group('Data & security', row('swap', 'Sync', S.lastSync ? `Synced ${S.lastSync}` : 'Not yet', `<button class="btn" data-act="sync" style="width:100%">Sync now</button>`)
@@ -677,6 +679,16 @@ document.addEventListener('click', async e => {
   }
   else if (d.delh) change(doc => Object.assign(doc.holdings[d.delh], { deleted: true, updatedAt: now }));
   else if (d.dun) change(doc => Object.assign(doc.unparsed[d.dun], { deleted: true, updatedAt: now }));
+  else if (d.act === 'newtoken') {
+    if (!(Date.now() - (S.armToken || 0) < 8000)) { S.armToken = Date.now(); return status('Tap Replace again to confirm. Your Shortcut stops working until you paste the new token.'); }
+    S.armToken = 0;
+    const token = C.randB64(24);
+    const r = await api('/inbox/token', { method: 'PUT', body: JSON.stringify({ inboxHash: await C.sha256(token) }) }).catch(e => ({ ok: false, e }));
+    if (!r.ok) return status('Could not replace the token: ' + (r.e?.message || r.status));
+    change(doc => (doc.inbox = { ...doc.inbox, token, updatedAt: Date.now() }));
+    await navigator.clipboard.writeText(token).catch(() => {});
+    status('New token copied. Paste it into both Shortcut automations.');
+  }
   else if (d.act === 'token') { await navigator.clipboard.writeText(S.doc.inbox.token); status('Inbox token copied'); }
   else if (d.act === 'sync') sync();
   else if (d.act === 'sheetclose') closeSheet();
@@ -831,11 +843,11 @@ function notice(ok, title, msg, ms = 10000) {
 async function boot() {
   // back from Zerodha's login: show the result over the Invest screen, then tidy the address
   const back = new URLSearchParams(location.search);
-  if (back.has('kite')) {
-    const n = back.get('kite');
-    S.kiteNotice = n === 'error' ? [false, 'Kite sync failed', back.get('msg') || 'Please try again.'] : [true, 'Holdings synced', `${n} holding${n === '1' ? '' : 's'} from Kite`];
-    history.replaceState(null, '', location.pathname + location.hash);
-  }
+  // only a sync started on this device in the last 15 minutes shows a result, so a crafted link can't show a fake message
+  const started = back.has('kite') && Date.now() - ((await kv.get('kiteWaiting')) || 0) < 15 * 60e3, n = back.get('kite');
+  if (started && /^\d{1,4}$/.test(n)) S.kiteNotice = [true, 'Holdings synced', `${n} holding${n === '1' ? '' : 's'} from Kite`];
+  else if (started) { S.kiteNotice = [false, 'Kite sync failed', (back.get('msg') || 'Please try again.').slice(0, 200)]; await kv.set('kiteWaiting', null); }
+  if (back.has('kite')) history.replaceState(null, '', location.pathname + location.hash);
   if (views[location.hash.slice(1)]) { S.tab = location.hash.slice(1); S.wantSort = S.tab === 'txns'; } // opened from a notification
   navigator.serviceWorker?.addEventListener('message', e => { // notification tapped while the app was already running
     if (!views[e.data?.open]) return;

@@ -25,6 +25,8 @@ Oh, and if you have recurring payments, it reminds you to keep enough balance in
 - Your server keeps only encrypted data. It cannot read your transactions.
 - Your server seals each SMS for your devices when it receives the SMS.
 - Notifications contain no amounts and no names.
+- Only this app's own scripts run on its pages (Content Security Policy), and no other site can frame it.
+- If your Bank SMS token leaks, replace it in Settings → Bank SMS. The old token stops working immediately. A leaked token can add at most 500 messages before the app collects them.
 - **You cannot reset the passphrase.** If you forget it, you lose your data. Download a backup from Settings → Data & security.
 
 ## Install

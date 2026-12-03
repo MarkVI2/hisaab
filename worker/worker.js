@@ -3,7 +3,8 @@ import { seal, sha256, knownHash, b64 } from '../web/crypto.js';
 import { parseSms, isNoise, buildRules, categorise, merchantKey } from '../web/parse.js';
 import { DEFAULTS } from '../web/budget.js';
 
-const json = (data, status = 200) => Response.json(data, { status });
+// API answers are never cached anywhere and never content-sniffed
+const json = (data, status = 200) => Response.json(data, { status, headers: { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } });
 const bad = (status, error) => json({ error }, status);
 const kvGet = async (db, k) => JSON.parse((await db.prepare('SELECT v FROM kv WHERE k = ?').bind(k).first())?.v ?? 'null');
 const kvSet = (db, k, v) => db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').bind(k, JSON.stringify(v)).run();
@@ -40,8 +41,10 @@ const backToApp = (origin, params) => Response.redirect(`${origin}/?${new URLSea
 
 async function kiteCallback(env, ctx, db, row, q, origin) {
   const st = await kvGet(db, 'kiteState');
+  // a forged callback (wrong state) changes nothing, so it can't cancel the sync you started
+  if (!row || !st || q.get('state') !== st.state) return backToApp(origin, { kite: 'error', msg: 'That sync link expired. Tap Sync from Kite again.' });
   await kvSet(db, 'kiteState', null); // one attempt per Sync tap
-  if (!row || !st || q.get('state') !== st.state || Date.now() - st.at > 10 * 60e3) return backToApp(origin, { kite: 'error', msg: 'That sync link expired. Tap Sync from Kite again.' });
+  if (Date.now() - st.at > 10 * 60e3) return backToApp(origin, { kite: 'error', msg: 'That sync link expired. Tap Sync from Kite again.' });
   if (q.get('status') !== 'success' || !q.get('request_token')) return backToApp(origin, { kite: 'error', msg: 'Sync cancelled. Nothing was changed.' });
   try {
     const key = env.KITE_API_KEY, rt = q.get('request_token'), v3 = { 'X-Kite-Version': '3' };
@@ -102,12 +105,12 @@ export default {
 
     if (p === '/api/salt') return row ? json({ salt: row.salt }) : json({ error: 'not initialised', setup: !!env.SETUP_CODE }, 404);
 
-    // One-time setup. Whoever calls this first owns the instance: run it right after deploy.
+    // One-time setup. npm run setup sets a SETUP_CODE, so only the person who deployed can create the vault.
+    // No code on the server (deployed some other way) = nobody can, except on localhost for development.
     if (p === '/api/init' && m === 'POST') {
       if (row) return bad(409, 'already initialised');
       const b = await req.json();
-      // npm run setup sets a one-time SETUP_CODE, so only the person who deployed can create the vault
-      if (env.SETUP_CODE && b.setupCode !== env.SETUP_CODE) return bad(403, 'wrong setup code');
+      if (env.SETUP_CODE ? b.setupCode !== env.SETUP_CODE : url.hostname !== 'localhost') return bad(403, 'wrong setup code');
       await db.prepare('INSERT INTO vault (id, ver, blob, salt, auth_hash, inbox_hash, pubkey) VALUES (1, 1, ?, ?, ?, ?, ?)')
         .bind(b.blob, b.salt, b.authHash, b.inboxHash, JSON.stringify(b.pubkey)).run();
       return json({ ver: 1 });
@@ -115,6 +118,7 @@ export default {
 
     // iPhone Shortcut posts each bank SMS here with the write-only inbox token. Sealed before storing.
     if (p === '/api/inbox' && m === 'POST') {
+      if (+req.headers.get('content-length') > 4000) return bad(413, 'too long'); // before reading or parsing anything
       const body = await req.text();
       let msg;
       try { msg = JSON.parse(body); } catch { msg = { text: body }; }
@@ -122,9 +126,13 @@ export default {
       const shape = { at: Date.now(), token: !token ? 'missing' : row && hash === row.inbox_hash ? 'ok' : 'wrong', type: req.headers.get('content-type'),
         fields: msg && typeof msg === 'object' ? Object.entries(msg).slice(0, 10).map(([k, v]) => [k, Array.isArray(v) ? 'array' : typeof v, typeof v === 'string' ? v.length : v && typeof v === 'object' ? Object.keys(v).slice(0, 8) : null]) : typeof msg,
         bodyLen: body.length };
-      ctx?.waitUntil(kvSet(db, 'lastInbox', shape));
-      if (!row || hash !== row.inbox_hash) return bad(401, 'unauthorised');
+      // at most one write a minute for a wrong token, so strangers can't use up the free daily database writes
+      const ok = row && hash === row.inbox_hash;
+      if (ok || Date.now() - ((await kvGet(db, 'lastInbox'))?.at || 0) > 60e3) ctx?.waitUntil(kvSet(db, 'lastInbox', shape));
+      if (!ok) return bad(401, 'unauthorised');
       if (body.length > 4000) return bad(413, 'too long');
+      // a leaked SMS token can't fill the database: 500 unread messages is months of normal use
+      if ((await db.prepare('SELECT COUNT(*) AS n FROM inbox').first()).n >= 500) return bad(429, 'inbox full: open the app to collect messages');
       // Shortcuts makes it easy to leave the JSON key blank or named differently: take any text we were given.
       const vals = msg && typeof msg === 'object' ? Object.entries(msg) : [];
       const pick = re => vals.find(([k, v]) => re.test(k) && typeof v === 'string')?.[1];
@@ -163,6 +171,13 @@ export default {
       const n = await kvGet(db, 'notice');
       if (n?.kind === 'classify' && n.n) await kvSet(db, 'notice', { ...n, n: 0 }); // you're looking now: restart the count
       return json((await db.prepare('SELECT id, sealed FROM inbox ORDER BY id').all()).results);
+    }
+    // A new SMS token (Settings → Bank SMS), when the old one may have leaked. Needs the passphrase-derived token.
+    if (p === '/api/inbox/token' && m === 'PUT') {
+      const h = (await req.json())?.inboxHash;
+      if (typeof h !== 'string' || h.length !== 44) return bad(400, 'bad token hash');
+      await db.prepare('UPDATE vault SET inbox_hash = ? WHERE id = 1').bind(h).run();
+      return json({ ok: true });
     }
     if (p === '/api/inbox' && m === 'DELETE') {
       await db.prepare('DELETE FROM inbox WHERE id <= ?').bind(+url.searchParams.get('upto') || 0).run();
