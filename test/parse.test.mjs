@@ -424,6 +424,20 @@ test('pass-through: cash deposits passed on to a friend are suggested, and once 
   assert.equal(passThroughs(L3).length, 0);
 });
 
+test('refunds: a failed vend paid back by the same payee cancels the spend; partial refunds and other payees are not paired', () => {
+  const T = Object.fromEntries([
+    tx('p', '2026-12-02', 30, 'dr', 'ICICI-321', 'Go Grab'), tx('r', '2026-12-02', 30, 'cr', 'ICICI-321', 'Go Grab'), // vend failed, money back
+    tx('p2', '2026-12-02', 40, 'dr', 'ICICI-321', 'Go Grab'), tx('r2', '2026-12-04', 25, 'cr', 'ICICI-321', 'Go Grab'), // partial: asked
+    tx('x', '2026-12-03', 60, 'cr', 'ICICI-321', 'JOHN SMITH'), // different payee, same day: not a refund
+  ].map(t => [t.id, t]));
+  const L = enrich(T, DEFAULTS), by = Object.fromEntries(L.map(t => [t.id, t]));
+  assert.deepEqual([by.r.c, by.r.refund, by.r.ask], ['Food', true, false]);
+  assert.equal(by.r2.refund, undefined);
+  assert.equal(by.x.refund, undefined);
+  assert.equal(summary(L, DEFAULTS, '2026-12-05').spentBefore, 40 - 0, 'the refunded 30 nets out; the 40 stays (partial refund not assumed)');
+  assert.equal(passThroughs(L).length, 0, 'money back from the same payee is never "pass-through"');
+});
+
 test('merge is last-write-wins per record, tombstones sync', () => {
   const a = { txns: { x: { updatedAt: 1, cat: 'Food' }, y: { updatedAt: 5 } }, holdings: {}, settings: { updatedAt: 2, spendPct: 30 } };
   const b = { txns: { x: { updatedAt: 3, cat: 'Bills' }, y: { updatedAt: 4, deleted: true } }, settings: { updatedAt: 1 } };

@@ -65,6 +65,16 @@ export function enrich(txns, s, learned = {}) {
   const own = [...new Set(out.map(t => t.acct.split('-')[1]).filter(d => /^\d{3,}$/.test(d)))];
   const mine = cp => cp && own.some(o => cp.endsWith(o) || o.endsWith(cp));
   for (const t of out) if (tr.has(t.id) || (!t.cat && mine(t.cp))) t.c = 'Transfer';
+  // Refunds: money back from the payee you just paid, same amount, same account, within 7 days (a failed vend, a cancelled
+  // order). It takes the payment's category, so the two cancel out in spending. Partial refunds stay with you to sort.
+  const same = (a, b) => { const x = merchantKey(a.desc), y = merchantKey(b.desc); return x && (x === y || (Math.min(x.length, y.length) >= 6 && (x.startsWith(y) || y.startsWith(x)))); };
+  const paired = new Set();
+  const named = t => [s.stipendMatch, s.contractMatch].some(r => { try { return r && new RegExp(r, 'i').test(t.desc); } catch { return false; } });
+  for (const c of out.filter(t => t.dir === 'cr' && !t.cat && !named(t)).sort((a, b) => a.date.localeCompare(b.date))) {
+    const d = out.find(d => d.dir === 'dr' && !paired.has(d.id) && d.acct === c.acct && Math.abs(d.amt - c.amt) < 0.005 && same(d, c)
+      && d.date <= c.date && Date.parse(c.date) - Date.parse(d.date) <= 7 * 864e5 && spendOf(d) > 0);
+    if (d) { paired.add(d.id); Object.assign(c, { c: d.c, refund: true, ask: false }); }
+  }
   return out.sort((a, b) => b.date.localeCompare(a.date) || (b.at || 0) - (a.at || 0));
 }
 
@@ -91,7 +101,7 @@ export function passThroughs(list, dismissed = []) {
   const inOk = t => t.dir === 'cr' && (t.c === 'Income:Other' || t.c === 'Lending') && (!t.cat || t.cat === 'Lending');
   const outOk = t => t.dir === 'dr' && !dismissed.includes(t.id) && t.c !== 'Pass-through' && !/^(Transfer|Invest:)/.test(t.c);
   for (const d of [...list].filter(outOk).sort((a, b) => a.date.localeCompare(b.date))) {
-    const near = list.filter(c => inOk(c) && !used.has(c.id) && c.acct === d.acct && c.date <= d.date && Date.parse(d.date) - Date.parse(c.date) <= 3 * day);
+    const near = list.filter(c => inOk(c) && !c.refund && !used.has(c.id) && merchantKey(c.desc) !== merchantKey(d.desc) && c.acct === d.acct && c.date <= d.date && Date.parse(d.date) - Date.parse(c.date) <= 3 * day);
     // one credit of the same amount, or all of one day's credits adding up to it
     const one = near.find(c => Math.abs(c.amt - d.amt) < 0.005);
     const byDay = Object.values(Object.groupBy?.(near, c => c.date) ?? near.reduce((g, c) => ((g[c.date] ??= []).push(c), g), {}));

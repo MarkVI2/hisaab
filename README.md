@@ -87,6 +87,7 @@ The first import also lets the app learn: it spots your likely salary from repea
   - **Income / gift:** e.g. you were paid in cash
 - **Not spending, not income:**
   - transfers between your own accounts
+  - **refunds**: money back from a payee you just paid, same amount within 7 days (a failed vending machine, a cancelled order), takes the payment's category, so the two cancel out. Partial refunds are asked about
   - **pass-through**: someone else's money moving through your account, e.g. a friend deposits cash and you send it on by UPI. The app spots money that comes in and goes straight back out (same total, same account, within 3 days) and asks; it never decides alone
   - lending to and repayments from friends
   - investing

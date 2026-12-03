@@ -131,7 +131,7 @@ async function syncNow() {
 // ---- views ----
 const bar = (a, b, c = '') => `<div class="bar"><i style="width:0;${c}" data-s="width:${Math.min(100, b > 0 ? (a / b) * 100 : 0)}%"></i></div>`;
 const txRow = (t, extra = '') => `<div class="row" data-open="${esc(t.id)}" role="button" tabindex="0">${av(t.c)}
-  <div class="grow"><div>${esc(t.desc)}</div><div class="mute">${day(t.date, { day: 'numeric', month: 'short' })} · ${esc(nice(t.c))}${t.friend ? ' · friend' : ''} · ${esc(t.acct)}</div></div>
+  <div class="grow"><div>${esc(t.desc)}</div><div class="mute">${day(t.date, { day: 'numeric', month: 'short' })} · ${esc(nice(t.c))}${t.refund ? ' · refund' : ''}${t.friend ? ' · friend' : ''} · ${esc(t.acct)}</div></div>
   <div class="amt"><div class="n ${t.dir === 'cr' ? 'pos' : ''}">${t.dir === 'cr' ? '+' : ''}${inr2(t.amt)}</div>${extra}</div></div>`;
 
 function insight(L, r, s, today) {
