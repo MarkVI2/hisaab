@@ -10,6 +10,14 @@ There is a learning curve, but I have tried to make sure you can start tracking 
 
 Oh, and if you have recurring payments, it reminds you to keep enough balance in your savings account. (Mostly savings accounts, since I am a student with no credit with the banking moguls yet.)
 
+## Screenshots
+
+The screenshots use made-up demo data. They follow your GitHub theme (light or dark).
+
+| Today | Activity | Invest | Sort a payment |
+|---|---|---|---|
+| <picture><source media="(prefers-color-scheme: dark)" srcset="screenshots/today-dark.png"><img src="screenshots/today-light.png" alt="Today: daily allowance, budget pace and accounts" width="200"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="screenshots/activity-dark.png"><img src="screenshots/activity-light.png" alt="Activity: payments by day with categories" width="200"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="screenshots/invest-dark.png"><img src="screenshots/invest-light.png" alt="Invest: net worth, accounts and holdings" width="200"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="screenshots/sort-dark.png"><img src="screenshots/sort-light.png" alt="The app asks who a new payee is" width="200"></picture> |
+
 ## Features
 
 - **Daily allowance** from a percentage of last month's income. The remainder goes to investments.
