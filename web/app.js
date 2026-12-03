@@ -884,9 +884,11 @@ async function unlock(pass, confirm, setupCode) {
     S.ver = 1;
     await kv.set('salt', salt);
   } else if (local) { // this device's encrypted copy: works offline, and a wrong passphrase fails to open it
-    const k = await C.deriveKeys(pass, knownSalt);
+    const salt = knownSalt || (await r.json()).salt; // devices set up before the salt was kept locally ask the server once
+    const k = await C.deriveKeys(pass, salt);
     S.doc = await C.decrypt(k.encKey, local.blob).catch(() => { throw new Error('Wrong passphrase'); });
     Object.assign(S, k, { ver: local.ver, dirty: local.dirty });
+    await kv.set('salt', salt);
   } else {
     const salt = (await r.json()).salt;
     Object.assign(S, await C.deriveKeys(pass, salt));

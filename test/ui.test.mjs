@@ -426,6 +426,19 @@ test('holdings: a total typed as "avg cost" is read as the total; editing saves 
   assert.match(text(views.invest()), /▲ ₹16,389/);
 });
 
+test('unlock: a device that has its vault copy but not yet the salt gets the salt from the server (passphrase with @)', async () => {
+  const salt = C.randB64(16), pass = 'my@pass word 2026', k = await C.deriveKeys(pass, salt);
+  await fresh([tx('a', today, 10, 'dr', 'Tea')]);
+  idb.clear(); idb.set('vault', { ver: 3, dirty: false, blob: await C.encrypt(k.encKey, S.doc) });
+  Object.assign(S, { encKey: null, authToken: null, doc: null, bits: null });
+  const real = globalThis.fetch;
+  globalThis.fetch = async url => (url === '/api/salt' ? { ok: true, status: 200, json: async () => ({ salt }) } : real(url));
+  try { await submit('unlock', { pass }); } finally { globalThis.fetch = real; }
+  assert.equal(nodes['#status'].textContent, '');
+  assert.equal(S.authToken, k.authToken);
+  assert.equal(idb.get('salt'), salt, 'kept for offline unlocks from now on');
+});
+
 test('lock: passphrase opens this device\'s copy offline; Face ID / Touch ID through a passkey; auto-lock when idle', async () => {
   const salt = C.randB64(16), k = await C.deriveKeys('correct horse battery', salt);
   await fresh([tx('a', today, 10, 'dr', 'Tea')]);
